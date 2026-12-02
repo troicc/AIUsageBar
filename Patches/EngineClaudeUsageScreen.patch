@@ -1,0 +1,491 @@
+diff --git a/Sources/CodexBarCore/Providers/Claude/ClaudeCLISession.swift b/Sources/CodexBarCore/Providers/Claude/ClaudeCLISession.swift
+index ffb8ae0..8a29041 100644
+--- a/Sources/CodexBarCore/Providers/Claude/ClaudeCLISession.swift
++++ b/Sources/CodexBarCore/Providers/Claude/ClaudeCLISession.swift
+@@ -59,6 +59,8 @@ actor ClaudeCLISession {
+     private var startedAt: Date?
+     private var startupScreenPending = false
+     private var launchedInProbeDirectory = false
++    /// Everything the CLI has drawn since launch. See `ClaudeTerminalScreen` for why the stream alone is not enough.
++    private var screen = ClaudeTerminalScreen()
+ 
+     // Workspace-trust dialogs are answered by `handleStartupScreen()` before any command is typed. Claude Code
+     // 2.1.282+ preselects "No, exit" there, so a blind Enter (the old behavior) quits the CLI on every launch.
+@@ -207,6 +209,7 @@ actor ClaudeCLISession {
+ 
+                 if stopNeedles
+                     .contains(where: normalizedScan.contains) || (stopWhenNormalized?(normalizedScan) == true)
++                    || self.screenSatisfies(stopWhenNormalized, afterStreamed: normalizedScan)
+                 {
+                     stoppedEarly = true
+                     break
+@@ -282,6 +285,19 @@ actor ClaudeCLISession {
+         self.cleanup()
+     }
+ 
++    /// The screen as it stands, for a caller that needs what is shown rather than what was written.
++    func screenText() -> String {
++        self.screen.text
++    }
++
++    /// The stream spells a label with letters missing wherever the screen already held them ("Curent session"), and a
++    /// stop condition waiting for that label then never comes true. Once this capture has drawn a value of its own,
++    /// the condition is put to the screen as well.
++    private func screenSatisfies(_ condition: (@Sendable (String) -> Bool)?, afterStreamed stream: String) -> Bool {
++        guard let condition, stream.contains("%") else { return false }
++        return condition(Self.normalizedNeedle(self.screen.text))
++    }
++
+     /// Reads the first screen of a fresh launch and answers the workspace-trust dialog when it is shown.
+     /// Returns once the screen has been idle without a trust dialog, or after a short deadline.
+     private func handleStartupScreen() async throws {
+@@ -473,6 +489,7 @@ actor ClaudeCLISession {
+         self.binaryPath = binary
+         self.startedAt = Date()
+         self.startupScreenPending = true
++        self.screen = ClaudeTerminalScreen(rows: Int(win.ws_row), columns: Int(win.ws_col))
+         self.launchedInProbeDirectory = Self.isDedicatedProbeDirectory(workingDirectory)
+     }
+ 
+@@ -607,6 +624,7 @@ actor ClaudeCLISession {
+             }
+             break
+         }
++        self.screen.feed(appended)
+         return appended
+     }
+ 
+diff --git a/Sources/CodexBarCore/Providers/Claude/ClaudeStatusProbe.swift b/Sources/CodexBarCore/Providers/Claude/ClaudeStatusProbe.swift
+index 1688444..fa64ffb 100644
+--- a/Sources/CodexBarCore/Providers/Claude/ClaudeStatusProbe.swift
++++ b/Sources/CodexBarCore/Providers/Claude/ClaudeStatusProbe.swift
+@@ -1441,7 +1441,7 @@ extension ClaudeStatusProbe {
+             }
+             : nil
+         do {
+-            return try await ClaudeCLISession.current.capture(
++            let stream = try await ClaudeCLISession.current.capture(
+                 subcommand: subcommand,
+                 binary: binary,
+                 timeout: timeout,
+@@ -1450,6 +1450,13 @@ extension ClaudeStatusProbe {
+                 stopWhenNormalized: stopWhenNormalized,
+                 settleAfterStop: subcommand == "/usage" ? 2.0 : 0.25,
+                 sendEnterEvery: sendEnterEvery)
++            guard subcommand == "/usage" else { return stream }
++            // The CLI redraws only the cells that changed, so the stream can lose letters the screen already held:
++            // a session reset written over the typed "/usage" arrived as "Reets4:50pm" and was not recognized. Read
++            // the panel off the screen whenever the screen shows it; the stream remains for everything else.
++            let screen = await ClaudeCLISession.current.screenText()
++            let shown = screen.lowercased().filter { !$0.isWhitespace }
++            return Self.usageCaptureHasSessionValue(shown) ? screen : stream
+         } catch ClaudeCLISession.SessionError.processExited {
+             await ClaudeCLISession.current.reset()
+             throw ClaudeStatusProbeError.timedOut
+diff --git a/Sources/CodexBarCore/Providers/Claude/ClaudeTerminalScreen.swift b/Sources/CodexBarCore/Providers/Claude/ClaudeTerminalScreen.swift
+new file mode 100644
+index 0000000..e35a78e
+--- /dev/null
++++ b/Sources/CodexBarCore/Providers/Claude/ClaudeTerminalScreen.swift
+@@ -0,0 +1,401 @@
++import Foundation
++
++/// What a terminal shows after everything the Claude CLI has written to it.
++///
++/// The CLI redraws only the cells that changed and steps over the rest with cursor moves, so text read straight from
++/// the stream loses every letter the screen already held. "Resets 4:50pm", drawn over a row that showed "❯ /usage",
++/// arrives as "Re", a jump over the shared "s", then "ets 4:50pm", and reads "Reets4:50pm" once the escape codes are
++/// stripped. Only the screen holds the line as it is shown, and only if it has been fed every byte since launch.
++struct ClaudeTerminalScreen: Sendable {
++    private enum State: Sendable {
++        case text
++        case escape
++        /// `ESC ( B` and the like: one more character belongs to the sequence.
++        case escapeIntermediate
++        case control
++        /// A title or other string command, which runs to BEL or `ESC \`.
++        case string
++        case stringEscape
++    }
++
++    private static let blank: Character = " "
++    /// The right half of a character that is two cells wide.
++    private static let continuation: Character = "\u{0}"
++
++    let rows: Int
++    let columns: Int
++    private var cells: [[Character]]
++    private var row = 0
++    /// May stand one past the last column after writing there; the next character then wraps.
++    private var column = 0
++    private var savedRow = 0
++    private var savedColumn = 0
++    private var state = State.text
++    private var parameters = ""
++    /// The first bytes of a character that a read cut in two.
++    private var partial: [UInt8] = []
++    /// The main screen while the alternate one is shown.
++    private var mainCells: [[Character]]?
++    private var mainRow = 0
++    private var mainColumn = 0
++
++    init(rows: Int = 50, columns: Int = 160) {
++        self.rows = max(1, rows)
++        self.columns = max(2, columns)
++        self.cells = Array(
++            repeating: Array(repeating: Self.blank, count: max(2, columns)),
++            count: max(1, rows))
++    }
++
++    /// The rows that show anything, top to bottom, without the blank ones and without trailing spaces.
++    var text: String {
++        var lines: [String] = []
++        for cells in self.cells {
++            var line = String(cells.filter { $0 != Self.continuation })
++            while line.last == Self.blank {
++                line.removeLast()
++            }
++            if !line.isEmpty {
++                lines.append(line)
++            }
++        }
++        return lines.joined(separator: "\n")
++    }
++
++    mutating func feed(_ data: Data) {
++        guard !data.isEmpty else { return }
++        var bytes = self.partial
++        bytes.append(contentsOf: data)
++        let whole = Self.wholeCharacterCount(in: bytes)
++        self.partial = Array(bytes[whole...])
++        for scalar in String(decoding: bytes[..<whole], as: UTF8.self).unicodeScalars {
++            self.take(scalar)
++        }
++    }
++
++    /// How many leading bytes form whole UTF-8 characters. A character cut by the end of a read waits for its rest.
++    private static func wholeCharacterCount(in bytes: [UInt8]) -> Int {
++        var index = bytes.count
++        var steps = 0
++        while index > 0, steps < 4 {
++            index -= 1
++            steps += 1
++            let byte = bytes[index]
++            if byte & 0b1100_0000 == 0b1000_0000 {
++                continue
++            }
++            let length = byte >= 0xF0 ? 4 : byte >= 0xE0 ? 3 : byte >= 0xC0 ? 2 : 1
++            return bytes.count - index >= length ? bytes.count : index
++        }
++        return bytes.count
++    }
++
++    private mutating func take(_ scalar: Unicode.Scalar) {
++        switch self.state {
++        case .text:
++            switch scalar.value {
++            case 0x1B:
++                self.state = .escape
++            case 0x0D:
++                self.column = 0
++            case 0x0A, 0x0B, 0x0C:
++                self.lineFeed()
++            case 0x08:
++                self.column = max(0, min(self.column, self.columns - 1) - 1)
++            case 0x09:
++                self.column = min(self.columns - 1, (self.column / 8 + 1) * 8)
++            case 0x00...0x1F, 0x7F...0x9F:
++                break
++            default:
++                self.put(scalar)
++            }
++        case .escape:
++            self.state = .text
++            switch scalar {
++            case "[":
++                self.parameters = ""
++                self.state = .control
++            case "]", "P", "^", "_", "X":
++                self.state = .string
++            case "(", ")", "*", "+", "#", "%", " ":
++                self.state = .escapeIntermediate
++            case "7":
++                self.saveCursor()
++            case "8":
++                self.restoreCursor()
++            case "D":
++                self.lineFeed()
++            case "E":
++                self.column = 0
++                self.lineFeed()
++            case "M":
++                self.reverseLineFeed()
++            case "c":
++                self.eraseDisplay(mode: 2)
++                self.row = 0
++                self.column = 0
++            default:
++                break
++            }
++        case .escapeIntermediate:
++            self.state = .text
++        case .control:
++            switch scalar.value {
++            case 0x20...0x3F:
++                if self.parameters.unicodeScalars.count < 64 {
++                    self.parameters.unicodeScalars.append(scalar)
++                }
++            case 0x40...0x7E:
++                self.state = .text
++                self.control(scalar)
++            case 0x1B:
++                self.state = .escape
++            case 0x00...0x1F:
++                break
++            default:
++                self.state = .text
++            }
++        case .string:
++            if scalar.value == 0x07 {
++                self.state = .text
++            } else if scalar.value == 0x1B {
++                self.state = .stringEscape
++            }
++        case .stringEscape:
++            // `ESC \` ends the string; anything else after ESC begins a new sequence.
++            if scalar == "\\" {
++                self.state = .text
++            } else {
++                self.state = .escape
++                self.take(scalar)
++            }
++        }
++    }
++
++    private mutating func control(_ final: Unicode.Scalar) {
++        let parameters = self.parameters
++        // Private modes and keyboard protocols reuse the letters of cursor moves. Of those only the alternate screen
++        // changes what is shown.
++        if let first = parameters.unicodeScalars.first, first.value >= 0x3C {
++            if first == "?", final == "h" || final == "l" {
++                let modes = parameters.dropFirst().split(separator: ";").map { Int($0) ?? 0 }
++                if modes.contains(1049) || modes.contains(1047) || modes.contains(47) {
++                    self.showAlternateScreen(final == "h")
++                }
++            }
++            return
++        }
++        guard !parameters.unicodeScalars.contains(where: { $0.value < 0x30 }) else { return }
++        let numbers = parameters.split(separator: ";", omittingEmptySubsequences: false).map { Int($0) ?? 0 }
++        func count(_ index: Int) -> Int {
++            let value = numbers.indices.contains(index) ? numbers[index] : 0
++            return min(max(1, value), 10000)
++        }
++        let mode = numbers.first ?? 0
++        let column = min(self.column, self.columns - 1)
++
++        switch final {
++        case "A":
++            self.moveTo(row: self.row - count(0), column: column)
++        case "B", "e":
++            self.moveTo(row: self.row + count(0), column: column)
++        case "C", "a":
++            self.moveTo(row: self.row, column: column + count(0))
++        case "D":
++            self.moveTo(row: self.row, column: column - count(0))
++        case "E":
++            self.moveTo(row: self.row + count(0), column: 0)
++        case "F":
++            self.moveTo(row: self.row - count(0), column: 0)
++        case "G", "`":
++            self.moveTo(row: self.row, column: count(0) - 1)
++        case "d":
++            self.moveTo(row: count(0) - 1, column: column)
++        case "H", "f":
++            self.moveTo(row: count(0) - 1, column: count(1) - 1)
++        case "J":
++            self.eraseDisplay(mode: mode)
++        case "K":
++            self.eraseLine(mode: mode)
++        case "X":
++            self.blank(row: self.row, from: column, to: column + count(0))
++        case "P":
++            self.shiftLine(from: column, by: -count(0))
++        case "@":
++            self.shiftLine(from: column, by: count(0))
++        case "L":
++            self.shiftLines(from: self.row, by: count(0))
++        case "M":
++            self.shiftLines(from: self.row, by: -count(0))
++        case "S":
++            self.shiftLines(from: 0, by: -count(0))
++        case "T":
++            self.shiftLines(from: 0, by: count(0))
++        case "s":
++            if parameters.isEmpty { self.saveCursor() }
++        case "u":
++            if parameters.isEmpty { self.restoreCursor() }
++        default:
++            break
++        }
++    }
++
++    private mutating func put(_ scalar: Unicode.Scalar) {
++        let width = Self.width(of: scalar)
++        guard width > 0 else { return }
++        if self.column + width > self.columns {
++            self.column = 0
++            self.lineFeed()
++        }
++        // Writing over half of a wide character leaves nothing of it.
++        if self.cells[self.row][self.column] == Self.continuation, self.column > 0 {
++            self.cells[self.row][self.column - 1] = Self.blank
++        }
++        let next = self.column + width
++        if next < self.columns, self.cells[self.row][next] == Self.continuation {
++            self.cells[self.row][next] = Self.blank
++        }
++        self.cells[self.row][self.column] = Character(scalar)
++        if width == 2 {
++            self.cells[self.row][self.column + 1] = Self.continuation
++        }
++        self.column = next
++    }
++
++    /// Cells a character takes: none for marks that join the one before, two for East Asian wide ones and emoji.
++    private static func width(of scalar: Unicode.Scalar) -> Int {
++        let value = scalar.value
++        if value < 0x300 { return 1 }
++        switch value {
++        case 0x0300...0x036F, 0x1AB0...0x1AFF, 0x1DC0...0x1DFF, 0x200B...0x200F, 0x2028...0x202E, 0x2060...0x2064,
++             0x20D0...0x20FF, 0xFE00...0xFE0F, 0xFE20...0xFE2F, 0xFEFF, 0xE0100...0xE01EF:
++            return 0
++        case 0x1100...0x115F, 0x2E80...0x303E, 0x3041...0x33FF, 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xA000...0xA4CF,
++             0xA960...0xA97F, 0xAC00...0xD7A3, 0xF900...0xFAFF, 0xFE30...0xFE4F, 0xFF00...0xFF60, 0xFFE0...0xFFE6,
++             0x1F300...0x1F64F, 0x1F680...0x1F6FF, 0x1F900...0x1F9FF, 0x20000...0x3FFFD:
++            return 2
++        default:
++            return 1
++        }
++    }
++
++    private var blankRow: [Character] {
++        Array(repeating: Self.blank, count: self.columns)
++    }
++
++    private mutating func moveTo(row: Int, column: Int) {
++        self.row = min(max(0, row), self.rows - 1)
++        self.column = min(max(0, column), self.columns - 1)
++    }
++
++    private mutating func saveCursor() {
++        self.savedRow = self.row
++        self.savedColumn = self.column
++    }
++
++    private mutating func restoreCursor() {
++        self.moveTo(row: self.savedRow, column: self.savedColumn)
++    }
++
++    private mutating func lineFeed() {
++        if self.row >= self.rows - 1 {
++            self.cells.removeFirst()
++            self.cells.append(self.blankRow)
++        } else {
++            self.row += 1
++        }
++    }
++
++    private mutating func reverseLineFeed() {
++        if self.row <= 0 {
++            self.cells.removeLast()
++            self.cells.insert(self.blankRow, at: 0)
++        } else {
++            self.row -= 1
++        }
++    }
++
++    private mutating func blank(row: Int, from start: Int, to end: Int) {
++        let lower = max(0, start)
++        let upper = min(self.columns, end)
++        guard lower < upper else { return }
++        for index in lower..<upper {
++            self.cells[row][index] = Self.blank
++        }
++    }
++
++    private mutating func eraseLine(mode: Int) {
++        let column = min(self.column, self.columns - 1)
++        switch mode {
++        case 0:
++            self.blank(row: self.row, from: column, to: self.columns)
++        case 1:
++            self.blank(row: self.row, from: 0, to: column + 1)
++        default:
++            self.cells[self.row] = self.blankRow
++        }
++    }
++
++    private mutating func eraseDisplay(mode: Int) {
++        switch mode {
++        case 0:
++            self.eraseLine(mode: 0)
++            for index in (self.row + 1)..<max(self.row + 1, self.rows) {
++                self.cells[index] = self.blankRow
++            }
++        case 1:
++            self.eraseLine(mode: 1)
++            for index in 0..<self.row {
++                self.cells[index] = self.blankRow
++            }
++        default:
++            for index in 0..<self.rows {
++                self.cells[index] = self.blankRow
++            }
++        }
++    }
++
++    /// Moves the rest of the cursor's line right (inserting blanks) or left (deleting cells).
++    private mutating func shiftLine(from column: Int, by amount: Int) {
++        var line = self.cells[self.row]
++        let size = min(abs(amount), self.columns - column)
++        guard size > 0 else { return }
++        if amount > 0 {
++            line.removeLast(size)
++            line.insert(contentsOf: Array(repeating: Self.blank, count: size), at: column)
++        } else {
++            line.removeSubrange(column..<(column + size))
++            line.append(contentsOf: Array(repeating: Self.blank, count: size))
++        }
++        self.cells[self.row] = line
++    }
++
++    /// Moves the rows from `row` down (inserting blank ones there) or up (deleting them).
++    private mutating func shiftLines(from row: Int, by amount: Int) {
++        let size = min(abs(amount), self.rows - row)
++        guard size > 0 else { return }
++        if amount > 0 {
++            self.cells.removeLast(size)
++            self.cells.insert(contentsOf: Array(repeating: self.blankRow, count: size), at: row)
++        } else {
++            self.cells.removeSubrange(row..<(row + size))
++            self.cells.append(contentsOf: Array(repeating: self.blankRow, count: size))
++        }
++    }
++
++    private mutating func showAlternateScreen(_ shown: Bool) {
++        if shown {
++            guard self.mainCells == nil else { return }
++            self.mainCells = self.cells
++            self.mainRow = self.row
++            self.mainColumn = self.column
++            self.eraseDisplay(mode: 2)
++            self.row = 0
++            self.column = 0
++        } else if let main = self.mainCells {
++            self.cells = main
++            self.mainCells = nil
++            self.moveTo(row: self.mainRow, column: self.mainColumn)
++        }
++    }
++}

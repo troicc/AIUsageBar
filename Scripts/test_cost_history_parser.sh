@@ -152,3 +152,15 @@ swiftc -module-cache-path "$MODULE_CACHE" \
   "$TMP/main.swift" \
   -o "$TMP/antigravity-local-usage-regression"
 "$TMP/antigravity-local-usage-regression"
+
+# The engine's model of the terminal screen lives in a patch: take it from there.
+git init -q "$TMP/engine-screen"
+git -C "$TMP/engine-screen" apply \
+  --include='Sources/CodexBarCore/Providers/Claude/ClaudeTerminalScreen.swift' \
+  "$ROOT/Patches/EngineClaudeUsageScreen.patch"
+cp "$ROOT/Scripts/claude_terminal_screen_regression.swift" "$TMP/main.swift"
+swiftc -module-cache-path "$MODULE_CACHE" \
+  "$TMP/engine-screen/Sources/CodexBarCore/Providers/Claude/ClaudeTerminalScreen.swift" \
+  "$TMP/main.swift" \
+  -o "$TMP/claude-terminal-screen-regression"
+"$TMP/claude-terminal-screen-regression"

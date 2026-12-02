@@ -121,6 +121,72 @@ struct ClaudeQuotaHistoryRegression {
         let broken = ClaudeQuotaHistoryStore(storageDirectory: directory)
         _ = broken.record(snapshot: first, now: start)
         precondition(broken.persistenceError != nil && (try! Data(contentsOf: file)) == Data("broken".utf8))
+        // The history files are read and written directly instead of through the
+        // JSON coders; they must stay the same files. Each side reads what the
+        // other writes, across leap days, month ends and odd keys and values.
+        func legacyEncode(_ accounts: QuotaHistoryFile.Accounts) throws -> Data {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            encoder.outputFormatting = [.sortedKeys]
+            return try encoder.encode(accounts)
+        }
+        func legacyDecode(_ data: Data) throws -> QuotaHistoryFile.Accounts {
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            return try decoder.decode(QuotaHistoryFile.Accounts.self, from: data)
+        }
+        var times: [TimeInterval] = [0, 1, 59, 86_399, 86_400, 951_782_399, 951_782_400, 951_868_800, 1_078_012_800,
+                                     1_709_164_800, 1_709_251_199, 1_735_689_599, 1_735_689_600, 4_107_542_399,
+                                     253_402_300_799]
+        for step in 0..<1500 { times.append(Double(step) * 2_750_003 + Double(step % 7) * 86_400) }
+        let percents: [Double] = [0, 1, 12, 37.5, 12.3, 0.1 + 0.2, 1e-5, 99.99, 100, 5.1288783550262451, 0.0088393688201904297]
+        var manyLanes: [String: [ClaudeQuotaSample]] = [:]
+        manyLanes["five-hour"] = times.enumerated().map { index, time in
+            ClaudeQuotaSample(timestamp: Date(timeIntervalSince1970: time), usedPercent: percents[index % percents.count],
+                              resetsAt: index % 3 == 0 ? nil : Date(timeIntervalSince1970: min(time + 18_000, 253_402_300_799)))
+        }
+        manyLanes["gemini/pro::weekly"] = [ClaudeQuotaSample(timestamp: start, usedPercent: 5, resetsAt: nil)]
+        manyLanes["empty"] = []
+        let manyAccounts: QuotaHistoryFile.Accounts = ["a1": manyLanes, "引号\"和\\斜杠": ["weekly": manyLanes["five-hour"]!], "none": [:]]
+        let written = QuotaHistoryFile.plainEncode(manyAccounts)!
+        precondition(try! legacyDecode(written) == manyAccounts, "earlier builds read the files written now")
+        precondition(QuotaHistoryFile.plainDecode(try! legacyEncode(manyAccounts)) == manyAccounts,
+                     "the files earlier builds wrote are read the same")
+        precondition(QuotaHistoryFile.plainDecode(written) == manyAccounts && (try! QuotaHistoryFile.decode(written)) == manyAccounts
+                     && (try! QuotaHistoryFile.encode(manyAccounts)) == written)
+        precondition(QuotaHistoryFile.plainEncode([:]) == Data("{}".utf8) && QuotaHistoryFile.plainDecode(Data("{}".utf8)) == [:])
+        // Anything not in the plain form is left to the coders: read, or refused, exactly as before.
+        func entry(_ fields: String) -> Data { Data("{\"a\":{\"weekly\":[{\(fields)}]}}".utf8) }
+        let notPlain = [
+            entry("\"timestamp\":\"2026-12-01T05:37:38.500Z\",\"usedPercent\":1"),
+            entry("\"timestamp\":\"2026-12-01T13:37:38+08:00\",\"usedPercent\":1"),
+            entry("\"timestamp\":\"2026-02-30T00:00:00Z\",\"usedPercent\":1"),
+            entry("\"timestamp\":\"2026-12-01T24:00:00Z\",\"usedPercent\":1"),
+            entry("\"timestamp\":\"1969-12-31T23:59:59Z\",\"usedPercent\":1"),
+            entry("\"timestamp\":\"2026-12-01T05:37:38Z\",\"usedPercent\":1,\"resetsAt\":null"),
+            entry("\"timestamp\":\"2026-12-01T05:37:38Z\",\"usedPercent\":true"),
+            entry("\"timestamp\":\"2026-12-01T05:37:38Z\",\"usedPercent\":\"1\""),
+            entry("\"timestamp\":\"2026-12-01T05:37:38Z\""),
+            entry("\"usedPercent\":1"),
+            entry("\"timestamp\":786_000_000,\"usedPercent\":1".replacingOccurrences(of: "_", with: "")),
+            Data("{\"a\":{\"weekly\":{}}}".utf8), Data("{\"a\":[]}".utf8), Data("[]".utf8), Data("broken".utf8), Data(),
+        ]
+        for data in notPlain {
+            precondition(QuotaHistoryFile.plainDecode(data) == nil, "not plain: \(String(decoding: data, as: UTF8.self))")
+            precondition((try? QuotaHistoryFile.decode(data)) == (try? legacyDecode(data)),
+                         "read or refused as before: \(String(decoding: data, as: UTF8.self))")
+        }
+        precondition(notPlain.contains { (try? QuotaHistoryFile.decode($0)) != nil }
+                     && notPlain.contains { (try? QuotaHistoryFile.decode($0)) == nil }, "both kinds are covered")
+        let halfSecond: QuotaHistoryFile.Accounts = ["a": ["weekly": [
+            ClaudeQuotaSample(timestamp: Date(timeIntervalSince1970: 1_800_000_000.5), usedPercent: 1, resetsAt: nil)]]]
+        precondition(QuotaHistoryFile.plainEncode(halfSecond) == nil
+                     && (try! QuotaHistoryFile.encode(halfSecond)) == (try! legacyEncode(halfSecond)))
+        let notANumber: QuotaHistoryFile.Accounts = ["a": ["weekly": [
+            ClaudeQuotaSample(timestamp: start, usedPercent: .nan, resetsAt: nil)]]]
+        precondition(QuotaHistoryFile.plainEncode(notANumber) == nil && (try? QuotaHistoryFile.encode(notANumber)) == nil
+                     && (try? legacyEncode(notANumber)) == nil, "a value JSON cannot hold is refused as before")
+        print("PASS | Quota history files: read and written directly, the same files as the JSON coders'")
         // Attribution: rises during local Claude Code activity count as
         // Claude Code; rises with no local activity count as other devices.
         let t0 = Date(timeIntervalSince1970: 1_800_000_000)
@@ -199,11 +265,139 @@ struct ClaudeQuotaHistoryRegression {
                                                     DateInterval(start: t0, end: weekEnd)]
                      && cardCycles[0].exhausted == [DateInterval(start: t0, duration: 0)] && cardCycles[1].exhausted.isEmpty,
                      "the card ends one weekly window and begins the next")
+        // Both halves still belong to the one week the server counts: the
+        // week shown is that whole window, not the days since the card.
+        let wholeWeek = DateInterval(start: weekEnd.addingTimeInterval(-7 * 86400), end: weekEnd)
+        precondition(cardCycles.allSatisfy { $0.window == wholeWeek }, "a card does not change the window the cycles lie in")
+        precondition(weekCycles[0].window == weekCycles[0].interval && weekCycles[0].evenPercentAtEnd == 100,
+                     "without a card a cycle is its whole window")
+        // A card used 5 days in: an even pace through the first allowance had
+        // reached 5/7 when it was cut short; the second runs from zero to 100.
+        let lateCard = ClaudeQuotaSeries(id: "weekly", title: "Weekly", samples: [
+            ClaudeQuotaSample(timestamp: t0, usedPercent: 10, resetsAt: weekEnd),
+            ClaudeQuotaSample(timestamp: t0.addingTimeInterval(5 * 86400), usedPercent: 100, resetsAt: weekEnd),
+            ClaudeQuotaSample(timestamp: t0.addingTimeInterval(5 * 86400 + 300), usedPercent: 0, resetsAt: weekEnd),
+            ClaudeQuotaSample(timestamp: t0.addingTimeInterval(5 * 86400 + 3600), usedPercent: 4, resetsAt: weekEnd),
+        ]).cycles()
+        precondition(lateCard.count == 2 && abs(lateCard[0].evenPercentAtEnd - 500.0 / 7) < 1e-9
+                     && lateCard[1].evenPercentAtEnd == 100 && lateCard[1].window == DateInterval(start: t0, end: weekEnd),
+                     "the even pace of a cut-short cycle aims at the window's reset")
+        // A reset card on the 5-hour window moves its reset time instead: the
+        // new window is said to begin before the old one's reset, even a
+        // little before the last reading that still showed the old one
+        // (12/1: 75% at 13:32 with a reset at 14:09, then 2% at 13:37 with a
+        // reset at 18:19). The old window ends where the new one takes over,
+        // so the two share no time and the old one is as wide as it lasted.
+        func minute(_ minutes: Double) -> Date { t0.addingTimeInterval(minutes * 60) }
+        let moved = ClaudeQuotaSeries(id: "five-hour", title: "5 hours", samples: [
+            ClaudeQuotaSample(timestamp: minute(40), usedPercent: 1, resetsAt: minute(300)),
+            ClaudeQuotaSample(timestamp: minute(264), usedPercent: 75, resetsAt: minute(300)),
+            // A card: begins at 252, before the reading at 264.
+            ClaudeQuotaSample(timestamp: minute(270), usedPercent: 2, resetsAt: minute(552)),
+            ClaudeQuotaSample(timestamp: minute(438), usedPercent: 100, resetsAt: minute(552)),
+            // Another: begins at 450, between the two readings.
+            ClaudeQuotaSample(timestamp: minute(456), usedPercent: 0, resetsAt: minute(750)),
+            ClaudeQuotaSample(timestamp: minute(600), usedPercent: 40, resetsAt: minute(750)),
+            // Still read after its reset, and the next begins a minute "before" it.
+            ClaudeQuotaSample(timestamp: minute(756), usedPercent: 40, resetsAt: minute(750)),
+            ClaudeQuotaSample(timestamp: minute(762), usedPercent: 1, resetsAt: minute(1049)),
+        ]).cycles()
+        precondition(moved.map(\.interval) == [DateInterval(start: minute(0), end: minute(264)),
+                                               DateInterval(start: minute(264), end: minute(450)),
+                                               DateInterval(start: minute(450), end: minute(750)),
+                                               DateInterval(start: minute(750), end: minute(1049))],
+                     "a 5-hour window replaced by a reset card ends where the next begins")
+        precondition(moved.map(\.window) == [DateInterval(start: minute(0), end: minute(300)),
+                                             DateInterval(start: minute(252), end: minute(552)),
+                                             DateInterval(start: minute(450), end: minute(750)),
+                                             DateInterval(start: minute(749), end: minute(1049))]
+                     && moved.map(\.peakPercent) == [75, 100, 40, 1]
+                     && moved[1].exhausted == [DateInterval(start: minute(438), end: minute(450))]
+                     && moved[2].exhausted.isEmpty,
+                     "the windows keep their own reset times, and a used-up stretch stops with its window")
+        // An unused window's reset rolls on with every reading (Antigravity):
+        // nothing was replaced, so each is left whole.
+        let rolling = ClaudeQuotaSeries(id: "five-hour", title: "5 hours", samples: [
+            ClaudeQuotaSample(timestamp: minute(0), usedPercent: 0, resetsAt: minute(300)),
+            ClaudeQuotaSample(timestamp: minute(30), usedPercent: 0, resetsAt: minute(330)),
+            ClaudeQuotaSample(timestamp: minute(60), usedPercent: 3, resetsAt: minute(354)),
+        ]).cycles()
+        precondition(rolling.map(\.interval) == [DateInterval(start: minute(0), end: minute(300)),
+                                                 DateInterval(start: minute(30), end: minute(330)),
+                                                 DateInterval(start: minute(54), end: minute(354))],
+                     "an unused window with a rolling reset is not cut short")
+        // Readings whose reset time could not be read: usage, but no reset
+        // time (an idle account reports neither). They go with their
+        // neighbors: when the reset time is read again the line carries on
+        // instead of dropping to zero and starting over, and what was used
+        // is not counted a second time.
+        let unread = ClaudeQuotaSeries(id: "five-hour", title: "5 hours", samples: [
+            ClaudeQuotaSample(timestamp: minute(0), usedPercent: 0, resetsAt: nil),
+            ClaudeQuotaSample(timestamp: minute(30), usedPercent: 40, resetsAt: nil),
+            ClaudeQuotaSample(timestamp: minute(60), usedPercent: 100, resetsAt: nil),
+            ClaudeQuotaSample(timestamp: minute(90), usedPercent: 8, resetsAt: nil),
+            ClaudeQuotaSample(timestamp: minute(120), usedPercent: 65, resetsAt: nil),
+            ClaudeQuotaSample(timestamp: minute(130), usedPercent: 67, resetsAt: minute(370)),
+            ClaudeQuotaSample(timestamp: minute(140), usedPercent: 70, resetsAt: nil),
+            ClaudeQuotaSample(timestamp: minute(150), usedPercent: 72, resetsAt: minute(370)),
+        ])
+        precondition([1, 2, 4, 5, 6, 7].allSatisfy { unread.reset(before: $0) == nil && !unread.hasReset(before: $0) },
+                     "the line carries on where the reset time comes and goes")
+        precondition(unread.reset(before: 3).map { $0.end == minute(60) && $0.start == minute(60) } == true && unread.hasReset(before: 3),
+                     "starting over is still a reset, and marked as one")
+        precondition(ClaudeQuotaSeries.connects(unread.samples[4], unread.samples[5])
+                     && ClaudeQuotaSeries.connects(unread.samples[5], unread.samples[6]), "consumption is drawn across")
+        precondition(unread.windowConsumptions() == [0, 40, 60, 8, 57, 2, 3, 2]
+                     && unread.consumedPoints(in: DateInterval(start: minute(0), end: minute(150))) == 172,
+                     "nothing is counted twice")
+        precondition(unread.cycles().map(\.interval) == [DateInterval(start: minute(70), end: minute(370))]
+                     && unread.cycles()[0].usedPercent == 72, "the window is known from the readings that have its reset time")
+        // The neighbor's window decides when it can: a reading taken before
+        // that window began, or after it ended, was of another one.
+        let tooEarly = ClaudeQuotaSeries(id: "five-hour", title: "5 hours", samples: [
+            ClaudeQuotaSample(timestamp: minute(0), usedPercent: 10, resetsAt: nil),
+            ClaudeQuotaSample(timestamp: minute(20), usedPercent: 12, resetsAt: minute(310)),
+        ])
+        precondition(tooEarly.reset(before: 1).map { $0.end == minute(10) && $0.start == minute(10) } == true
+                     && tooEarly.hasReset(before: 1) && tooEarly.windowConsumptions() == [0, 12],
+                     "a reading from before the window began belongs to the one before")
+        let tooLate = ClaudeQuotaSeries(id: "five-hour", title: "5 hours", samples: [
+            ClaudeQuotaSample(timestamp: minute(0), usedPercent: 50, resetsAt: minute(10)),
+            ClaudeQuotaSample(timestamp: minute(20), usedPercent: 55, resetsAt: nil),
+        ])
+        precondition(tooLate.reset(before: 1).map { $0.end == minute(10) && $0.start == minute(20) } == true
+                     && tooLate.windowConsumptions() == [0, 55], "a reading after the window ended belongs to the next")
+        let inside = ClaudeQuotaSeries(id: "five-hour", title: "5 hours", samples: [
+            ClaudeQuotaSample(timestamp: minute(0), usedPercent: 50, resetsAt: minute(100)),
+            ClaudeQuotaSample(timestamp: minute(20), usedPercent: 55, resetsAt: nil),
+            ClaudeQuotaSample(timestamp: minute(40), usedPercent: 0, resetsAt: nil),
+        ])
+        precondition(inside.reset(before: 1) == nil && inside.reset(before: 2) != nil && inside.windowConsumptions() == [0, 5, 0],
+                     "inside the window it carries on; an idle reading (no usage, no reset time) still ends it")
         let corrected = ClaudeQuotaSeries(id: "weekly", title: "Weekly", samples: [
             ClaudeQuotaSample(timestamp: t0, usedPercent: 40, resetsAt: weekEnd),
             ClaudeQuotaSample(timestamp: t0.addingTimeInterval(120), usedPercent: 38, resetsAt: weekEnd),
         ])
         precondition(corrected.reset(before: 1) == nil && corrected.cycles().count == 1, "a small correction is not a reset")
+        // Usage handed back within a window (14% → 2%, the reset time
+        // unchanged): not a reset, but what is used afterwards is new
+        // consumption. A point of wavering still counts nothing.
+        let refunded = ClaudeQuotaSeries(id: "weekly", title: "Weekly", samples: [
+            ClaudeQuotaSample(timestamp: t0, usedPercent: 0, resetsAt: weekEnd),
+            ClaudeQuotaSample(timestamp: t0.addingTimeInterval(600), usedPercent: 14, resetsAt: weekEnd),
+            ClaudeQuotaSample(timestamp: t0.addingTimeInterval(1200), usedPercent: 13, resetsAt: weekEnd.addingTimeInterval(-60)),
+            ClaudeQuotaSample(timestamp: t0.addingTimeInterval(1800), usedPercent: 2, resetsAt: weekEnd),
+            ClaudeQuotaSample(timestamp: t0.addingTimeInterval(2400), usedPercent: 9, resetsAt: weekEnd),
+            ClaudeQuotaSample(timestamp: t0.addingTimeInterval(3000), usedPercent: 8, resetsAt: weekEnd),
+            ClaudeQuotaSample(timestamp: t0.addingTimeInterval(3600), usedPercent: 15, resetsAt: weekEnd),
+        ])
+        precondition(refunded.windowConsumptions() == [0, 14, 0, 0, 7, 0, 6], "consumption counts on from the refunded level")
+        precondition(refunded.consumedPoints(in: DateInterval(start: t0, end: weekEnd)) == 27
+                     && (1..<refunded.samples.count).allSatisfy { refunded.reset(before: $0) == nil }
+                     && refunded.cycles().count == 1, "a refund is neither a reset nor a new cycle")
+        precondition(ClaudeQuotaSeries.handedBack(refunded.samples[2], refunded.samples[3])
+                     && !ClaudeQuotaSeries.handedBack(refunded.samples[1], refunded.samples[2])
+                     && !ClaudeQuotaSeries.restartedEarly(refunded.samples[2], refunded.samples[3]))
         let allowance = ClaudeQuotaSeries.fiveHourWindowsPerWeek(fiveHour: fiveHourLane, weekly: weeklyLane,
                                                                  now: t0.addingTimeInterval(20 * 3600))!
         let lastWeekly = weeklySamples.last!.usedPercent

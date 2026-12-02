@@ -64,10 +64,12 @@ struct QuotaPaceOverlay: View, Equatable {
         CGPoint(x: scale.position(date, width: size.width), y: QuotaTrendScale.plotY(percent, height: size.height))
     }
 
+    /// From zero at the cycle's start towards 100 at the window's reset. A
+    /// cycle a reset card cut short stops where it ended, below 100.
     private func drawGuide(_ cycle: ClaudeQuotaSeries.Cycle, in context: inout GraphicsContext, size: CGSize) {
         var guide = Path()
         guide.move(to: point(cycle.interval.start, 0, size))
-        guide.addLine(to: point(cycle.interval.end, 100, size))
+        guide.addLine(to: point(cycle.interval.end, cycle.evenPercentAtEnd, size))
         context.stroke(guide, with: .color(QuotaInsightStyle.even), style: StrokeStyle(lineWidth: 0.9, dash: [3, 3]))
     }
 

@@ -507,6 +507,15 @@ do {
     let reopened = ProviderActivityStore(storageDirectory: activityDir)
     require(reopened.record(snapshot: zaiReading(3, reset: "2026-11-21T14:00:00Z"), now: now.addingTimeInterval(9600))
                 .map(\.points) == [5, 3], "activity must survive a restart without new points")
+    // Usage handed back within the window (14 → 2, same reset time): what is used after it counts
+    // from the lower reading, instead of hiding below the old high-water mark; a point of jitter does not.
+    let refundDir = root.appendingPathComponent("activity-refund", isDirectory: true)
+    let refunded = ProviderActivityStore(storageDirectory: refundDir)
+    var refundSteps: [ProviderActivity.Step] = []
+    for (offset, used) in [(0.0, 0.0), (600, 14), (1200, 13), (1800, 2), (2400, 9), (3000, 8), (3600, 15)] {
+        refundSteps = refunded.record(snapshot: zaiReading(used, reset: "2026-11-21T14:00:00Z"), now: now.addingTimeInterval(offset))
+    }
+    require(refundSteps.map(\.points) == [14, 7, 6], "usage after a refund must count, got \(refundSteps.map(\.points))")
     let activityFile = activityDir.appendingPathComponent("provider-activity-v1.json")
     let activityAttrs = try! FileManager.default.attributesOfItem(atPath: activityFile.path)
     require((activityAttrs[.posixPermissions] as? NSNumber)?.intValue == 0o600, "activity file must be 0600")

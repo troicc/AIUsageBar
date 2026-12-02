@@ -181,12 +181,16 @@ final class ProviderActivityStore {
 
     /// Points consumed since the last reading. A window that started over
     /// (its reset time moved on and usage fell below the high-water mark)
-    /// counts from zero; within a window only rises above the mark count.
+    /// counts from zero; within a window only rises above the mark count,
+    /// and after usage is handed back the count goes on from the lower reading.
     private static func rise(account: Account, used: Double, resetsAt: Date?) -> (points: Double, highWater: Double) {
         guard let highWater = account.highWater else { return (0, used) }
         let movedOn = !ClaudeQuotaSeries.sameWindow(account.resetsAt, resetsAt)
         if (movedOn && used < highWater) || highWater - used >= ClaudeQuotaSeries.earlyResetDrop {
             return (used, used)
+        }
+        if !movedOn, let previous = account.usedPercent, previous - used >= ClaudeQuotaSeries.refundDrop {
+            return (0, used)
         }
         return (max(0, used - highWater), max(highWater, used))
     }

@@ -132,13 +132,8 @@ struct CostHistoryPayload: Codable, Hashable {
     }
 
     private func days(from cutoff: Date, now: Date, calendar: Calendar) -> [CostHistoryDay] {
-        let formatter = DateFormatter()
-        formatter.calendar = calendar
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = calendar.timeZone
-        formatter.dateFormat = "yyyy-MM-dd"
-        return sortedDaily.filter { day in
-            guard let date = formatter.date(from: day.date) else { return false }
+        sortedDaily.filter { day in
+            guard let date = CostDayDates.date(day.date, calendar: calendar) else { return false }
             return date >= cutoff && date <= now
         }
     }
@@ -187,6 +182,39 @@ struct CostHistoryPayload: Codable, Hashable {
     private func positiveOrZero(_ value: Double?) -> Double? {
         guard let value = value, value.isFinite, value >= 0 else { return nil }
         return value
+    }
+}
+
+/// The start of each `yyyy-MM-dd` day, read once per calendar and time zone.
+/// The detail panel asks for the same few dozen days several times whenever
+/// it is drawn, and setting up and running a `DateFormatter` each time took
+/// far longer than the sums it was for.
+private enum CostDayDates {
+    private static let lock = NSLock()
+    private static var formatters: [String: DateFormatter] = [:]
+    private static var known: [String: [String: Date?]] = [:]
+
+    static func date(_ day: String, calendar: Calendar) -> Date? {
+        let zone = "\(calendar.identifier)|\(calendar.timeZone.identifier)"
+        lock.lock()
+        defer { lock.unlock() }
+        if let date = known[zone]?[day] { return date }
+        let formatter: DateFormatter
+        if let existing = formatters[zone] {
+            formatter = existing
+        } else {
+            formatter = DateFormatter()
+            formatter.calendar = calendar
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = calendar.timeZone
+            formatter.dateFormat = "yyyy-MM-dd"
+            formatters[zone] = formatter
+        }
+        let date = formatter.date(from: day)
+        // Days only ever add up to a few hundred; anything more is not worth remembering.
+        if (known[zone]?.count ?? 0) >= 4096 { known[zone] = [:] }
+        known[zone, default: [:]][day] = date
+        return date
     }
 }
 

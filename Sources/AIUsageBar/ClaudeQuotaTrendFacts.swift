@@ -69,8 +69,11 @@ struct QuotaTrendFacts {
             let end = min(windowEnd ?? now, now.addingTimeInterval(5 * 3600))
             currentRange = DateInterval(start: end.addingTimeInterval(-86_400), end: end)
         } else if insights {
-            if let cycle = weeklyCycles.last?.interval, cycle.start <= now, cycle.end > now {
-                currentRange = cycle
+            // The whole week, also after a reset card: the new allowance runs
+            // only from the card to the reset, and shown alone it would
+            // stretch a few days across the chart and hide the week before it.
+            if let cycle = weeklyCycles.last, cycle.interval.start <= now, cycle.interval.end > now {
+                currentRange = cycle.window
             } else {
                 currentRange = DateInterval(start: now.addingTimeInterval(-7 * 86_400), end: now)
             }

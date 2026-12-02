@@ -2,6 +2,43 @@
 
 > ⚠️ **记忆漂移提醒：本文件只是 2026-08-01 的人工快照，不是事实源。** 分支、HEAD、工作树、上游能力、依赖版本、CI 和发布状态都可能在下一次对话前改变。每次开始分析、修改、发布或接手任务时，必须先读取本文件，再用 `git status --short --branch`、`git log -5 --oneline --decorate`、`git branch -vv` 和当前代码/测试重新验证。发生冲突时，以工作树、代码、测试、CI 和 Git 历史为准，并在同一轮改动中同步修正本文件；不得仅凭模型记忆或本文件里的旧结论继续操作。
 
+## 2026-12-02（下午）5 小时没有重置时间和预测、重置卡后 5 小时窗口条重叠（已安装 build 202612021401，含 CI 构建的新引擎；2026-12-02 已提交到 main，**提交时尚未推送**）
+
+- 现象（用户截图）：5 小时视图不显示重置时间、没有预测曲线；每周视图下面的“5 小时窗口”条在 12/1 互相重叠。
+- **5 小时没有重置时间：根因在引擎读 `/usage` 的方式**。12-02 07:07 起所有 five-hour 读数 `resetsAt == nil`（每周的正常），而 `claude /usage` 屏幕上明明有 “Resets 4:50pm (时区)”。
+  - Claude Code 的界面只重画变化的格子，遇到屏幕上已有的相同字符就用光标跳转（`ESC[6G`）跳过。引擎把输出流剥掉控制码当文本读，于是丢字：用包装脚本录下引擎自己的会话，“Current session” 落在 “⚠ Your login expires in 3 days” 那一行上（第 6 列都是 r）→ `Curent session`；重置行落在输入的 “❯ /usage” 那一行上（第 5 列都是 s）→ `Reets4:50pm(时区)`，不匹配 `\bresets?\b`，会话重置时间就没了。会话百分比靠“按出现顺序取第一个百分比”的兜底才没丢。
+  - 附带后果：停止条件要在流里看到 `currentsession…N%`，现在永远等不到，每次刷新都把 `/usage` 跑满 20 秒超时（期间每 0.8 秒按一次回车），加上 `/status` 的 12 秒，一次刷新约 38 秒。
+  - 为什么今天才坏：登录到期提醒这一行今天出现，把屏幕内容挤下去才对上的（推断；时间吻合，没有单独验证）。续登录（`/login`）后提醒消失，很可能自行恢复，但这类丢字随时可能再出现在别的行（包括数字）。
+  - 改法：`Patches/EngineClaudeUsageScreen.patch`（已登记到 `patch_upstream.py`，排在 `EngineAntigravityPrintUsage.patch` 之后）。新增 `ClaudeTerminalScreen`（50×160 的终端屏幕模型：光标移动、擦除、换行滚动、插删行/字符、宽字符、OSC、备用屏幕），`ClaudeCLISession.readChunk()` 把从 PTY 读到的每个字节都喂给它（必须从进程启动起喂全，只喂一次抓取的片段没用）；`ClaudeStatusProbe.capture` 对 `/usage` 在屏幕上有会话百分比时返回屏幕文本，否则仍返回原始流；停止条件在本次抓取已经画出过 `%` 后也拿屏幕判断。`/status` 路径没动。
+  - 本机验证（引擎需要 Swift 6.2，本机编不了）：屏幕模型用本机 Swift 5.6 编译，回放 5 份真实录制（含引擎那次读丢的会话）都读出完整的 `Current session / 24% / Resets 4:49pm (时区)`，与另写的 Python 模型逐行一致，任意切分读入结果不变；`Scripts/claude_terminal_screen_regression.swift`（从补丁里取出模型编译，已挂进 `test_cost_history_parser.sh`）用合成流重现 `Curent session` / `Reets4:50pm`；在干净的 v0.46.0 上按 `patch_upstream.py` 全流程跑通，结果与工作副本逐字节相同，Monterey 扫描通过。补丁里接进 actor 的那几行本机没法编译，由 CI 验证（见下）。
+  - CI 与实测（用户同意后推送）：提交 2038341 只含补丁、`patch_upstream.py` 的登记、回归脚本及其在 `test_cost_history_parser.sh` 里的挂载，在 `origin/fix/claude-usage-screen`（本地同名分支指向同一提交；当时 github.com 的 git 通道经代理握手超时，提交和分支是用 `gh api` 的 Git Data 接口建的，blob/tree/commit 哈希与本地对象一致）。workflow_dispatch run 46816691299 成功（20 分钟），日志确认补丁已应用、回归在 CI 上通过。artifact 下载也会中断，用 `curl -C -` 续传，sha256 与 GitHub 给的 digest 一致。
+  - CI 引擎实测 `usage --provider claude`：primary 带回 `resetsAt`（16:49）和 `resetDescription`；`/usage` 抓取 26 s → 7 s，整次 38 s → 19.6 s（剩下 12 s 是 `/status`）。屏幕模型本身一次刷新约 10 ms CPU。用该 artifact 作模板（`AIUSAGEBAR_LOCAL_TEMPLATE_APP`）跑 `build_local_validation.sh` 后安装 build 202612021350，旧版备份 `/private/tmp/aiusagebar-install-backup.WG7UHO/AIUsageBar.app`。App 自己的第一次刷新（13:53）记下的 five-hour 读数带重置时间，`QuotaTrendFacts` 给出当前窗口 11:49–16:49 和预测用的 pace；之前的读数全部保留。12-02 07:07–13:09 之间那些没有重置时间的读数留在历史里，不补。
+  - 提交：main 已快进到 2038341（与 `origin/fix/claude-usage-screen` 是同一个提交），App 侧的全部改动（含上午那一节）在它后面的一个提交里。提交时 main 还没推送；发版前要先推送，推送后这个分支可以删。
+- **5 小时窗口条重叠**：5 小时的重置卡会把重置时间改掉（12/1：13:32 75% 重置 14:09 → 13:37 2% 重置 18:19；16:26 100% → 16:29 0% 重置 21:20）。`cycles()` 只在“重置时间不变”的重置卡处截断旧周期；重置时间变了就让旧窗口画满到自己的重置时间，和新窗口叠在一起，“已用满”的红色区间也跟着伸进新窗口。
+  - 改法：重置时间变了、且新窗口的开始（新重置 − 窗口长度）早于旧窗口的重置时间时，旧周期在 `min(旧重置, max(最后一条旧读数, 新窗口开始))` 结束，新周期从那里开始。只对用过的窗口这样做：Antigravity 闲置时重置时间每次读数都往后滚（全历史 500 多次 0→0），这些保持原样。
+  - 真实数据：12/1 变成 09:09–13:32、13:32–16:26、16:26–21:20 三条相邻的条；Antigravity 各额度线用过的窗口无重叠。Claude 历史里剩 11 处相邻周期重叠 60 秒（同一窗口内重置时间 ±1 分钟抖动，周期取组内最后一条读数的重置时间），没处理。
+- **重置时间读回来后，5 小时线在“现在”处归零重来**（用户截图）：07:07–13:42 的读数有用量但没有重置时间，13:53 起有了。`sameWindow(nil, 日期)` 为假，`reset(before:)` 就当成换了窗口：线掉到 0 再拉回 67%，`windowConsumptions()` 也把 67 点当新消耗又算了一遍（今天 5 小时消耗约 235 点，实际 170）。原设计默认“没有重置时间 = 账号闲置（0%）”。
+  - 改法：新增按读数判断的 `sameWindow(previous, next, duration:)`：有用量却没有重置时间的读数是“没读到”，归到相邻读数的窗口；除非相邻读数的窗口那时已经结束，或（知道窗口长度时）还没开始。`connects`、`restartedEarly`、`handedBack`、`reset(before:)` 改用它；窗口内只有回落 ≥25 点才算重置。闲置读数（0%、无重置时间）行为不变。`hasReset(before:)` 对“前一条有用量但没读到重置时间”的真重置也标“重置”（今天 11:54 的 100%→8%）。`cycles()` 只看有重置时间的读数，没变。
+  - 用真实历史渲染了 5 小时图：线连续到当前值，11:54 标了重置，预测正常。安装 build 202612021401（旧版备份 `/private/tmp/aiusagebar-install-backup.6co0jc/AIUsageBar.app`），读数全部保留，14:04 的新读数带重置时间。
+- 上午遗留的实测补上了：build 202612021151 运行 1 小时 14 分、弹窗开关 7 次后，`heap` 里 `NSHostingController<` 为 0，20 秒只用 0.03 s CPU，累计 20.6 s。
+- 验证：`test_cost_history_parser.sh`（新增 5 小时重置卡、闲置滚动窗口、终端屏幕用例）、`test_ui_contract.py`、`test_release_contract.py`、`test_monterey_patcher.py`、`test_smoke_contract.py`、`test_provider_auth.sh`、`bash -n`、`git diff --check` 均通过；`build_local_validation.sh` 通过，先装了只含 App 侧修复的 build 202612021305（旧版备份 `/private/tmp/aiusagebar-install-backup.YlnLYN/AIUsageBar.app`），随后换成带新引擎的 202612021350。
+- 看到但没动的：这个版本的 Claude Code 在用量面板打开时再输入 `/status` 不会切换面板，引擎那 12 秒的 `/status` 抓取大概已经拿不到东西（身份来自 `claude auth status`）；没验证，没改。
+
+## 2026-12-02 重置卡后“每周”图变宽、后台空转占 CPU、历史文件读写提速（已安装 build 202612021151；2026-12-02 与下午的改动一起提交到 main）
+
+- 现象（用户截图）：用了重置卡后，洞察版“每周”趋势只显示 3 天、每天的列特别宽。另要求查性能。
+- 每周图变宽的原因：12/1 13:32→13:37 周额度 100%→0%、重置时间不变（重置卡）。`cycles()` 按 10/16 的设计在卡处切出新周期，而洞察版每周视图把“最后一个周期的 interval”当显示范围，于是只剩卡到重置的 65.5 小时。
+  - 改法：`ClaudeQuotaSeries.Cycle` 新增 `window`（服务器的整个窗口）和 `evenPercentAtEnd`；`QuotaTrendFacts` 的每周范围改用 `cycle.window`，节奏/预测仍按新额度（卡→重置）算；`QuotaPaceOverlay.drawGuide` 被卡截断的周期匀速线停在当时应到的位置（本例 61%），不再画到 100%。
+- 同一天 16:26→16:29 周额度 14%→2%（重置时间不变、5 小时窗口重开）：低于 25 点的重置卡阈值，被当抖动，之后 12 个点的消耗藏在高水位下，预测偏乐观。新增 `refundDrop = 5` / `handedBack`：同窗口内回落 ≥5 点，之后从较低读数起算（`windowConsumptions()` 和 `ProviderActivityStore.rise` 都改了）。真实数据上“重置时剩余”约 54% → 约 33%。全历史里其余同窗口回落只有 1 点抖动。
+- **后台 CPU 的根因（已现场抓到）**：安装版进程累计 CPU 964 分钟（约 6% 核的长期平均）。详情弹窗关闭后 `NSPopover` 仍持有内容控制器，SwiftUI 视图留在隐藏窗口里继续观察 store；10:36:57 一次后台刷新后它进入逐帧重绘（`NSHostingView.layout → ViewRendererHost.render`，采样里唯一随时间变化的规则是 `TimelineView.UpdateFilter`），约 20% 核，持续 15.5 分钟，直到用户再次打开弹窗（内容被替换）才停。SwiftUI 内部的确切触发条件没复现出来（最小程序、真实面板、`heap` 挂起都试过），不要再从这里猜。
+  - 改法：`StatusPopoverPresenter.popoverDidClose` 里 `contentViewController = nil`（两个弹窗共用）。探针验证：关闭后控制器已销毁，再次显示正常，隐藏状态下每次刷新开销 0.08 s → ≈0。
+  - 没动：设置窗口关闭后内容仍在（`isReleasedWhenClosed = false`，里面没有 TimelineView，未见空转）；菜单行里的 compact `SubscriptionTimingView` 也有 `TimelineView(.periodic(from: Date(), by: 60))`，菜单关闭后不在窗口里。安装后若仍见长时间 15–25% 占用，先 `sample <pid>` 看是不是同一条栈。
+- 历史文件读写：`claude-quota-history-v1.json`（1.17 MB、13636 条）用 `JSONDecoder` 读约 1–2 s、`JSONEncoder` 写约 0.2 s，都在主线程（启动、每条新读数），且随历史无限增长。新增 `QuotaHistoryFile`（在 `ClaudeQuotaHistory.swift` 内，两个额度历史 store 共用）：朴素形式直接读写，其余形式（带小数秒/时区偏移、null、非数字等）仍走原 coder，接受/拒绝行为不变。实测读 1115 → 31 ms、写 204 → 4 ms（Antigravity 230 → 8 ms、30 → 3 ms），输出与原文件逐字节相同（小数按 `%.17g`，与 macOS 12 的 coder 一致）。
+- `CostHistoryPayload.days(from:)` 每次调用都新建 `DateFormatter` 并重解析所有日期；改为 `CostDayDates` 按日历+时区缓存，90 天数据 2.56 → 0.52 ms/次（打开详情时会调多次）。
+- 量过但没动的：`LocalSpendHistoryStore.saveStore` 每次刷新约 45 ms；打开详情约 300 ms 主线程；Antigravity 本地库扫描 0.08 s；引擎 `cost --provider claude` 2.5 s（子进程）。
+- 验证：`Scripts/test_cost_history_parser.sh` 全过（新增重置卡整周范围、回落重计、历史文件互读、活动分数回落用例），`test_ui_contract.py`、`test_release_contract.py`、`test_monterey_patcher.py`、`test_provider_auth.sh`、`bash -n`、`git diff --check` 均通过。`Tests/AIUsageBarTests` 未加对应用例（本机跑不了 SwiftPM 测试）。
+- 构建与安装：`AIUSAGEBAR_LOCAL_VERSION=0.10.0 Scripts/build_local_validation.sh` 通过（arm64 + x86_64、冒烟测试），`install_local.sh` 已安装 build 202612021151，旧版备份 `/private/tmp/aiusagebar-install-backup.xcVgOv/AIUsageBar.app`（helper 和 Sparkle 仍复制自旧安装）。安装后首次刷新用新写法重写了两个历史文件：之前的读数全部保留且未变；启动加首次刷新共 1.1 s CPU，堆 6.9 MB（旧进程运行 10 天后 31.6 MB）。安装后前 31 分钟（含启动和多次后台刷新，期间没人开过弹窗）进程共用 1.97 s CPU。当时真实进程上“开关一次详情弹窗后不再空转”还没实测到（观察的 28 分钟里弹窗一直没被打开）；下午已实测通过，见上一节。
+
 ## 2026-11-21 菜单栏/菜单按“最近用得多”排序，Antigravity 按在用的额度池显示，趋势图去掉假重置（已安装 build 202611211532，2026-11-21 已提交到 main 并推送）
 
 - 现象（用户截图）：菜单栏和 Antigravity 菜单行都显示 0%，来自 Claude/GPT 每周（99.6% 已用），但用户这周主要用 Gemini，这个 0% 没意义；菜单行标签还写成“Gemini · 每周”（按 windowMinutes 匹配到了错的行）。Antigravity 额度趋势图 5 小时视图里堆满几十条“重置”竖线。

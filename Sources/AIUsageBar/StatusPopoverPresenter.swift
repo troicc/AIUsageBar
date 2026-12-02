@@ -76,5 +76,16 @@ final class StatusPopoverPresenter: NSObject, NSPopoverDelegate {
 
     func popoverDidClose(_ notification: Notification) {
         menuClickLog.notice("\(self.name, privacy: .public) closed")
+        releaseContentIfClosed()
+    }
+
+    /// A closed popover keeps its window, and SwiftUI content left in it goes
+    /// on working out of sight: it is worked out again on every refresh, and
+    /// has been seen redrawing every frame (a fifth of a core) from a
+    /// background refresh until the popover was next opened, a quarter of an
+    /// hour later. Every show installs fresh content, so the old is let go.
+    private func releaseContentIfClosed() {
+        guard !popover.isShown else { return }
+        popover.contentViewController = nil
     }
 }

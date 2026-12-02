@@ -61,6 +61,28 @@ struct QuotaTrendFactsRegression {
         precondition(month.currentRange == ClaudeQuotaSeries.billingCycle(now: now, anchor: renews), "billing cycle")
         let unknown = QuotaTrendFacts(history: history, selected: "missing", insights: true, subscriptionDate: nil, now: now)
         precondition(unknown.lane?.id == "five-hour", "an unknown window falls back to the first lane")
+
+        // A reset card in the second week (used up, then back to zero with the
+        // same reset time): the weekly view still spans the whole week, so its
+        // days keep their width and the days before the card stay in view. The
+        // pace is that of the new allowance, from the card to the reset.
+        let cardAt = start.addingTimeInterval(9 * 86_400)
+        let carded = weekly.map { sample -> ClaudeQuotaSample in
+            let sinceCard = sample.timestamp.timeIntervalSince(cardAt)
+            guard sample.timestamp >= start.addingTimeInterval(7 * 86_400) else { return sample }
+            let used = sinceCard < 0 ? min(100, (sinceCard + 2 * 86_400) / 3600 * 2.5) : sinceCard / 3600 * 0.5
+            return ClaudeQuotaSample(timestamp: sample.timestamp, usedPercent: used, resetsAt: sample.resetsAt)
+        }
+        let cardHistory = [history[0], ClaudeQuotaSeries(id: "weekly", title: "Weekly", samples: carded)]
+        let cardWeek = QuotaTrendFacts(history: cardHistory, selected: "weekly", insights: true, subscriptionDate: nil, now: now)
+        let secondWeek = DateInterval(start: start.addingTimeInterval(7 * 86_400), end: start.addingTimeInterval(14 * 86_400))
+        let restarted = cardHistory[1].samples.last { $0.timestamp < cardAt }!.timestamp
+        precondition(cardWeek.laneCycles.count == 3 && cardWeek.laneCycles[2].interval == DateInterval(start: restarted, end: secondWeek.end),
+                     "the card begins a new cycle")
+        precondition(cardWeek.currentRange == secondWeek, "the weekly view spans the whole week after a reset card")
+        precondition(cardWeek.pace?.cycle == cardWeek.laneCycles[2].interval, "the pace is the new allowance's")
+        precondition(cardWeek.laneCycles.filter { $0.overlaps(cardWeek.currentRange) }.count == 2,
+                     "both allowances of the week are drawn")
         print("PASS | Quota trend facts: ranges, cycles, pace, allowance and thinning match the readings")
 
         // The cache hands back the same facts until something they depend on changes.

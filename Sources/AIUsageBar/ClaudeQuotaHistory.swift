@@ -80,7 +80,7 @@ struct ClaudeQuotaSeries: Hashable, Identifiable {
     static func connects(_ previous: ClaudeQuotaSample, _ next: ClaudeQuotaSample) -> Bool {
         next.timestamp > previous.timestamp &&
             next.timestamp.timeIntervalSince(previous.timestamp) <= observedGap &&
-            sameWindow(previous.resetsAt, next.resetsAt) &&
+            sameWindow(previous, next) &&
             !(previous.resetsAt.map { $0 <= next.timestamp } ?? false) &&
             next.usedPercent >= previous.usedPercent
     }
@@ -95,8 +95,11 @@ struct ClaudeQuotaSeries: Hashable, Identifiable {
         guard index > 0, index < samples.count else { return nil }
         let previous = samples[index - 1], next = samples[index]
         guard next.timestamp > previous.timestamp else { return nil }
-        if Self.restartedEarly(previous, next) { return (previous.timestamp, previous.timestamp) }
-        guard !Self.sameWindow(previous.resetsAt, next.resetsAt) else { return nil }
+        if Self.sameWindow(previous, next, duration: windowDuration) {
+            // Within one window only starting over early is a reset.
+            let startedOver = previous.usedPercent - next.usedPercent >= Self.earlyResetDrop
+            return startedOver ? (previous.timestamp, previous.timestamp) : nil
+        }
         let start = windowStart(at: index)
         // A reading taken just after its own reset time still reports the old window.
         let end = min(max(previous.resetsAt ?? start, previous.timestamp), next.timestamp)
@@ -109,13 +112,25 @@ struct ClaudeQuotaSeries: Hashable, Identifiable {
     /// A window that started over before its reset time, keeping that time:
     /// a reset card, or a reset granted by Anthropic.
     static func restartedEarly(_ previous: ClaudeQuotaSample, _ next: ClaudeQuotaSample) -> Bool {
-        sameWindow(previous.resetsAt, next.resetsAt) && previous.usedPercent - next.usedPercent >= earlyResetDrop
+        sameWindow(previous, next) && previous.usedPercent - next.usedPercent >= earlyResetDrop
+    }
+
+    /// A drop at least this large between two readings of one window is usage
+    /// handed back, not the point or so the server's figure wavers by.
+    static let refundDrop: Double = 5
+
+    /// Usage handed back within a window, short of starting it over: what is
+    /// used from here on is new consumption, counted from the lower reading.
+    static func handedBack(_ previous: ClaudeQuotaSample, _ next: ClaudeQuotaSample) -> Bool {
+        sameWindow(previous, next) && previous.usedPercent - next.usedPercent >= refundDrop
     }
 
     /// Whether a window ended between the readings at `index - 1` and `index`.
     /// An idle account reports no window, so starting one after that is not a reset.
     func hasReset(before index: Int) -> Bool {
-        index > 0 && index < samples.count && samples[index - 1].resetsAt != nil && reset(before: index) != nil
+        guard index > 0, index < samples.count else { return false }
+        let previous = samples[index - 1]
+        return (previous.resetsAt != nil || previous.usedPercent > 0) && reset(before: index) != nil
     }
 
     /// Readings inside `range`, plus the nearest one on each side so the line
@@ -214,6 +229,7 @@ struct ClaudeQuotaSeries: Hashable, Identifiable {
 
     /// Net new points consumed at each sample index (`0` at index 0), ignoring
     /// rebounds from small downward server fluctuations within the same window.
+    /// After usage is handed back the count goes on from the lower reading.
     func windowConsumptions() -> [Double] {
         guard let first = samples.first else { return [] }
         var result = Array(repeating: 0.0, count: samples.count)
@@ -225,6 +241,8 @@ struct ClaudeQuotaSeries: Hashable, Identifiable {
                 highWater = max(0, current)
             } else if current > highWater {
                 result[index] = current - highWater
+                highWater = current
+            } else if Self.handedBack(samples[index - 1], samples[index]) {
                 highWater = current
             }
         }
@@ -244,9 +262,14 @@ struct ClaudeQuotaSeries: Hashable, Identifiable {
 
     /// One window of this series, from its start to its reset, with the
     /// stretches it was used up and how much was used at the last reading.
-    /// A window that started over early ends there, and the next one begins.
+    /// A window that started over early ends there, and the next one begins,
+    /// so two windows that were used never share any time.
     struct Cycle: Hashable {
+        /// The stretch this allowance ran for: shorter than the window when a
+        /// reset card ended it early, or began it part-way through.
         let interval: DateInterval
+        /// The whole window as the server counts it, start to reset time.
+        let window: DateInterval
         let exhausted: [DateInterval]
         let usedPercent: Double
         var peakPercent: Double = 0
@@ -254,6 +277,14 @@ struct ClaudeQuotaSeries: Hashable, Identifiable {
         /// Shares more than an instant with `range`; touching its edge is not enough.
         func overlaps(_ range: DateInterval) -> Bool {
             min(interval.end, range.end) > max(interval.start, range.start)
+        }
+
+        /// Where an even pace through this allowance stands when the cycle
+        /// ends: 100 at the window's reset, less when it was cut short. The
+        /// allowance was meant to last until the reset either way.
+        var evenPercentAtEnd: Double {
+            let whole = window.end.timeIntervalSince(interval.start)
+            return whole > 0 ? min(100, max(0, interval.duration / whole * 100)) : 100
         }
     }
 
@@ -266,7 +297,8 @@ struct ClaudeQuotaSeries: Hashable, Identifiable {
         var restartedAt: Date?
         func flush(endingEarlyAt early: Date?) {
             guard let resetsAt = group.last?.resetsAt, let last = group.last else { return }
-            let start = max(resetsAt.addingTimeInterval(-duration), restartedAt ?? .distantPast)
+            let window = DateInterval(start: resetsAt.addingTimeInterval(-duration), end: resetsAt)
+            let start = max(window.start, restartedAt ?? .distantPast)
             let end = max(start, early ?? resetsAt)
             // From the first reading at 100% to the next one below it, or the window's end.
             var exhausted: [DateInterval] = []
@@ -280,16 +312,26 @@ struct ClaudeQuotaSeries: Hashable, Identifiable {
                 }
             }
             if let first = since { exhausted.append(DateInterval(start: first, end: max(first, end))) }
-            result.append(Cycle(interval: DateInterval(start: start, end: end), exhausted: exhausted,
+            result.append(Cycle(interval: DateInterval(start: start, end: end), window: window, exhausted: exhausted,
                                 usedPercent: last.usedPercent,
                                 peakPercent: group.map(\.usedPercent).max() ?? last.usedPercent))
         }
         for sample in samples where sample.resetsAt != nil {
             if let last = group.last {
                 if !Self.sameWindow(last.resetsAt, sample.resetsAt) {
-                    flush(endingEarlyAt: nil)
+                    // A reset card on the 5-hour window moves its reset time:
+                    // the new window begins before the old one's reset and
+                    // takes its place, no earlier than the last reading that
+                    // still showed the old one. An unused window is left
+                    // whole: its reset only rolls on while nothing is used.
+                    var replacedAt: Date?
+                    if let reset = last.resetsAt, let next = sample.resetsAt, group.contains(where: { $0.usedPercent > 0 }) {
+                        let begins = next.addingTimeInterval(-duration)
+                        if begins < reset { replacedAt = min(reset, max(last.timestamp, begins)) }
+                    }
+                    flush(endingEarlyAt: replacedAt)
                     group = []
-                    restartedAt = nil
+                    restartedAt = replacedAt
                 } else if Self.restartedEarly(last, sample) {
                     flush(endingEarlyAt: last.timestamp)
                     group = []
@@ -334,6 +376,24 @@ struct ClaudeQuotaSeries: Hashable, Identifiable {
         default: return false
         }
     }
+
+    /// Whether two consecutive readings are of one window. An idle account
+    /// reports no reset time and no usage; a reading with usage but no reset
+    /// time is one whose reset time could not be read. It goes with its
+    /// neighbor, unless the neighbor's window was over by then or, given the
+    /// window's `duration`, had not begun yet. Without this the line would
+    /// drop to zero and start over wherever the reset time comes or goes,
+    /// and everything used so far would count as spent again.
+    static func sameWindow(_ previous: ClaudeQuotaSample, _ next: ClaudeQuotaSample, duration: TimeInterval? = nil) -> Bool {
+        switch (previous.resetsAt, next.resetsAt) {
+        case let (reset?, nil) where next.usedPercent > 0:
+            return next.timestamp < reset
+        case let (nil, reset?) where previous.usedPercent > 0:
+            return duration.map { previous.timestamp >= reset.addingTimeInterval(-$0) } ?? true
+        default:
+            return sameWindow(previous.resetsAt, next.resetsAt)
+        }
+    }
 }
 
 extension ProviderSnapshot {
@@ -366,6 +426,215 @@ extension ProviderSnapshot {
     }
 }
 
+/// Reads and writes the quota history files (`[account: [lane: [reading]]]`).
+///
+/// The files are the JSON `JSONEncoder` has written from the start (ISO-8601
+/// times to the second, sorted keys) and stay that, so every build reads
+/// them. The coders are slow at it, though: about 2 s to read a few months of
+/// readings and 0.2 s to write them, on the main thread, at launch and on
+/// every new reading, and growing with a history that is kept for good. The
+/// readings in their plain form are therefore read and written directly here.
+/// Anything else (another date form, an odd value) goes through the coders as
+/// before, so what is accepted, refused and written does not change.
+enum QuotaHistoryFile {
+    typealias Accounts = [String: [String: [ClaudeQuotaSample]]]
+
+    static func decode(_ data: Data) throws -> Accounts {
+        if let accounts = plainDecode(data) { return accounts }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try decoder.decode(Accounts.self, from: data)
+    }
+
+    static func encode(_ accounts: Accounts) throws -> Data {
+        if let data = plainEncode(accounts) { return data }
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+        return try encoder.encode(accounts)
+    }
+
+    /// Nil unless every reading is in the plain form.
+    static func plainDecode(_ data: Data) -> Accounts? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? NSDictionary else { return nil }
+        var accounts: Accounts = [:]
+        var scratch = [UInt8](repeating: 0, count: timeLength)
+        for (account, lanes) in root {
+            guard let account = account as? String, let lanes = lanes as? NSDictionary else { return nil }
+            var decoded: [String: [ClaudeQuotaSample]] = [:]
+            for (lane, entries) in lanes {
+                guard let lane = lane as? String, let entries = entries as? NSArray else { return nil }
+                var samples: [ClaudeQuotaSample] = []
+                samples.reserveCapacity(entries.count)
+                for entry in entries {
+                    guard let fields = entry as? NSDictionary,
+                          let timestamp = (fields["timestamp"] as? NSString).flatMap({ time($0, scratch: &scratch) }),
+                          let used = (fields["usedPercent"] as? NSNumber).flatMap(percent)
+                    else { return nil }
+                    var resetsAt: Date?
+                    if let value = fields["resetsAt"] {
+                        guard let text = value as? NSString, let date = time(text, scratch: &scratch) else { return nil }
+                        resetsAt = date
+                    }
+                    samples.append(ClaudeQuotaSample(timestamp: timestamp, usedPercent: used, resetsAt: resetsAt))
+                }
+                decoded[lane] = samples
+            }
+            accounts[account] = decoded
+        }
+        return accounts
+    }
+
+    /// Nil unless every reading can be written in the plain form.
+    static func plainEncode(_ accounts: Accounts) -> Data? {
+        var out: [UInt8] = []
+        let readings = accounts.values.reduce(0) { $0 + $1.values.reduce(0) { $0 + $1.count } }
+        out.reserveCapacity(readings * 96 + 1024)
+        out.append(UInt8(ascii: "{"))
+        for (index, account) in accounts.keys.sorted().enumerated() {
+            if index > 0 { out.append(UInt8(ascii: ",")) }
+            guard appendKey(account, to: &out) else { return nil }
+            out.append(UInt8(ascii: "{"))
+            let lanes = accounts[account] ?? [:]
+            for (index, lane) in lanes.keys.sorted().enumerated() {
+                if index > 0 { out.append(UInt8(ascii: ",")) }
+                guard appendKey(lane, to: &out) else { return nil }
+                out.append(UInt8(ascii: "["))
+                for (index, sample) in (lanes[lane] ?? []).enumerated() {
+                    if index > 0 { out.append(UInt8(ascii: ",")) }
+                    out.append(UInt8(ascii: "{"))
+                    if let resetsAt = sample.resetsAt {
+                        out.append(contentsOf: resetsKey)
+                        guard appendTime(resetsAt, to: &out) else { return nil }
+                        out.append(UInt8(ascii: ","))
+                    }
+                    out.append(contentsOf: timestampKey)
+                    guard appendTime(sample.timestamp, to: &out), sample.usedPercent.isFinite else { return nil }
+                    out.append(contentsOf: usedKey)
+                    let used = sample.usedPercent
+                    if used == used.rounded(), abs(used) < 1e15 {
+                        out.append(contentsOf: String(Int64(used)).utf8)
+                    } else {
+                        // Seventeen digits, as the coder writes a fraction: always enough to read the same value back.
+                        out.append(contentsOf: String(format: "%.17g", used).utf8)
+                    }
+                    out.append(UInt8(ascii: "}"))
+                }
+                out.append(UInt8(ascii: "]"))
+            }
+            out.append(UInt8(ascii: "}"))
+        }
+        out.append(UInt8(ascii: "}"))
+        return Data(out)
+    }
+
+    private static let resetsKey = Array("\"resetsAt\":".utf8)
+    private static let timestampKey = Array("\"timestamp\":".utf8)
+    private static let usedKey = Array(",\"usedPercent\":".utf8)
+    /// `2026-12-01T05:37:38Z`
+    private static let timeLength = 20
+    /// The first second of the year 10000, past what four digits can say.
+    private static let endOfYears: TimeInterval = 253_402_300_800
+
+    /// A JSON number as the value the coders read from it. Fractions with
+    /// more digits than a `Double` holds arrive as decimals; they count only
+    /// when rounding them leaves no doubt.
+    private static func percent(_ number: NSNumber) -> Double? {
+        guard CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+        if let decimal = number as? NSDecimalNumber {
+            guard let exact = Double(decimal.stringValue), exact == decimal.doubleValue else { return nil }
+            return exact
+        }
+        return number.doubleValue
+    }
+
+    /// `"key":`, escaped as JSON.
+    private static func appendKey(_ key: String, to out: inout [UInt8]) -> Bool {
+        guard let quoted = try? JSONSerialization.data(withJSONObject: [key]), quoted.count >= 4 else { return false }
+        out.append(contentsOf: quoted.dropFirst().dropLast())
+        out.append(UInt8(ascii: ":"))
+        return true
+    }
+
+    /// A whole second from 1970 up to the year 9999, as `"yyyy-MM-ddTHH:mm:ssZ"`.
+    private static func appendTime(_ date: Date, to out: inout [UInt8]) -> Bool {
+        let seconds = date.timeIntervalSince1970
+        guard seconds >= 0, seconds < endOfYears, seconds == seconds.rounded(.down) else { return false }
+        let total = Int(seconds)
+        let (year, month, day) = civil(daysSince1970: total / 86_400)
+        let inDay = total % 86_400
+        func digits(_ value: Int, _ count: Int) {
+            var divisor = 1
+            for _ in 1..<count { divisor *= 10 }
+            var rest = value
+            for _ in 0..<count {
+                out.append(UInt8(ascii: "0") + UInt8(rest / divisor))
+                rest %= divisor
+                divisor /= 10
+            }
+        }
+        out.append(UInt8(ascii: "\""))
+        digits(year, 4); out.append(UInt8(ascii: "-")); digits(month, 2); out.append(UInt8(ascii: "-")); digits(day, 2)
+        out.append(UInt8(ascii: "T"))
+        digits(inDay / 3600, 2); out.append(UInt8(ascii: ":")); digits(inDay % 3600 / 60, 2)
+        out.append(UInt8(ascii: ":")); digits(inDay % 60, 2)
+        out.append(UInt8(ascii: "Z")); out.append(UInt8(ascii: "\""))
+        return true
+    }
+
+    /// Exactly `yyyy-MM-ddTHH:mm:ssZ` from 1970 on, naming a real day and time.
+    private static func time(_ text: NSString, scratch: inout [UInt8]) -> Date? {
+        guard text.length == timeLength else { return nil }
+        var used = 0
+        guard text.getBytes(&scratch, maxLength: timeLength, usedLength: &used, encoding: String.Encoding.ascii.rawValue,
+                            options: [], range: NSRange(location: 0, length: timeLength), remaining: nil),
+              used == timeLength
+        else { return nil }
+        func number(_ start: Int, _ count: Int) -> Int? {
+            var value = 0
+            for index in start..<(start + count) {
+                let digit = Int(scratch[index]) - 48
+                guard (0...9).contains(digit) else { return nil }
+                value = value * 10 + digit
+            }
+            return value
+        }
+        guard scratch[4] == UInt8(ascii: "-"), scratch[7] == UInt8(ascii: "-"), scratch[10] == UInt8(ascii: "T"),
+              scratch[13] == UInt8(ascii: ":"), scratch[16] == UInt8(ascii: ":"), scratch[19] == UInt8(ascii: "Z"),
+              let year = number(0, 4), let month = number(5, 2), let day = number(8, 2),
+              let hour = number(11, 2), let minute = number(14, 2), let second = number(17, 2),
+              year >= 1970, (1...12).contains(month), hour < 24, minute < 60, second < 60
+        else { return nil }
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+        let lengths = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+        guard day >= 1, day <= lengths[month - 1] else { return nil }
+        let days = daysSince1970(year: year, month: month, day: day)
+        return Date(timeIntervalSince1970: TimeInterval(days * 86_400 + hour * 3600 + minute * 60 + second))
+    }
+
+    // The Gregorian calendar by arithmetic (days in 400-year eras, March first).
+    private static func daysSince1970(year: Int, month: Int, day: Int) -> Int {
+        let y = month <= 2 ? year - 1 : year
+        let era = y / 400
+        let yearOfEra = y - era * 400
+        let dayOfYear = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1
+        let dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear
+        return era * 146_097 + dayOfEra - 719_468
+    }
+
+    private static func civil(daysSince1970 days: Int) -> (year: Int, month: Int, day: Int) {
+        let z = days + 719_468
+        let era = z / 146_097
+        let dayOfEra = z - era * 146_097
+        let yearOfEra = (dayOfEra - dayOfEra / 1460 + dayOfEra / 36_524 - dayOfEra / 146_096) / 365
+        let dayOfYear = dayOfEra - (365 * yearOfEra + yearOfEra / 4 - yearOfEra / 100)
+        let shifted = (5 * dayOfYear + 2) / 153
+        let day = dayOfYear - (153 * shifted + 2) / 5 + 1
+        let month = shifted < 10 ? shifted + 3 : shifted - 9
+        return (yearOfEra + era * 400 + (month <= 2 ? 1 : 0), month, day)
+    }
+}
+
 /// Account quota percentages stay separate from token and estimated-cost history.
 /// History is kept indefinitely: about 15 KB a day on disk.
 final class ClaudeQuotaHistoryStore {
@@ -380,9 +649,7 @@ final class ClaudeQuotaHistoryStore {
         fileURL = root.appendingPathComponent("claude-quota-history-v1.json")
         if FileManager.default.fileExists(atPath: fileURL.path) {
             do {
-                let decoder = JSONDecoder()
-                decoder.dateDecodingStrategy = .iso8601
-                accounts = try decoder.decode([String: [String: [ClaudeQuotaSample]]].self, from: Data(contentsOf: fileURL))
+                accounts = try QuotaHistoryFile.decode(Data(contentsOf: fileURL))
             } catch {
                 canSave = false
                 persistenceError = L("Quota history could not be read; the original file is preserved.")
@@ -435,10 +702,7 @@ final class ClaudeQuotaHistoryStore {
             let directory = fileURL.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            encoder.outputFormatting = [.sortedKeys]
-            try encoder.encode(accounts).write(to: fileURL, options: .atomic)
+            try QuotaHistoryFile.encode(accounts).write(to: fileURL, options: .atomic)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
             persistenceError = nil
         } catch {
@@ -470,9 +734,7 @@ final class AntigravityQuotaHistoryStore {
         fileURL = root.appendingPathComponent("antigravity-quota-history-v1.json")
         if FileManager.default.fileExists(atPath: fileURL.path) {
             do {
-                let decoder = JSONDecoder()
-                decoder.dateDecodingStrategy = .iso8601
-                accounts = try decoder.decode([String: [String: [ClaudeQuotaSample]]].self, from: Data(contentsOf: fileURL))
+                accounts = try QuotaHistoryFile.decode(Data(contentsOf: fileURL))
             } catch {
                 canSave = false
                 persistenceError = L("Quota history could not be read; the original file is preserved.")
@@ -585,10 +847,7 @@ final class AntigravityQuotaHistoryStore {
             let directory = fileURL.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            encoder.outputFormatting = [.sortedKeys]
-            try encoder.encode(accounts).write(to: fileURL, options: .atomic)
+            try QuotaHistoryFile.encode(accounts).write(to: fileURL, options: .atomic)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
             persistenceError = nil
         } catch {

@@ -2,7 +2,7 @@
 
 > ⚠️ **记忆漂移提醒：本文件只是 2026-08-01 的人工快照，不是事实源。** 分支、HEAD、工作树、上游能力、依赖版本、CI 和发布状态都可能在下一次对话前改变。每次开始分析、修改、发布或接手任务时，必须先读取本文件，再用 `git status --short --branch`、`git log -5 --oneline --decorate`、`git branch -vv` 和当前代码/测试重新验证。发生冲突时，以工作树、代码、测试、CI 和 Git 历史为准，并在同一轮改动中同步修正本文件；不得仅凭模型记忆或本文件里的旧结论继续操作。
 
-## 2026-12-11 Claude Code 2.1.345 改了重置行格式，5 小时和每周又没有重置时间（已安装 build 202612110947，含 CI 构建的新引擎；提交 b325541 在 `fix/claude-reset-note`，已推送，**main 尚未合入**）
+## 2026-12-11 Claude Code 2.1.345 改了重置行格式，5 小时和每周又没有重置时间（已安装 build 202612110947，含 CI 构建的新引擎；提交 b325541，2026-12-11 已快进合入 main 并推送）
 
 - 现象（用户反馈）：5 小时视图又不显示什么时候重置。额度历史里 12-10 20:12 起 5 小时读数全部没有 `resetsAt`（之前一段时有时无），12-11 08:58 起每周也没有。
 - 根因：Claude Code 2.1.345 在 `/usage` 的重置时间后面加了窗口进度：`Resets 1:30pm (Asia/Shanghai) · 37m of 5h`、`Resets Dec 18, 7am (Asia/Shanghai) · day 1 of 7`。屏幕模型读得完整（`resetDescription` 就是这两行），但引擎 `ClaudeStatusProbe.normalizeResetInput` 只去掉 `Resets` 和 `(时区)`，剩下 `1:30pm · 37m of 5h` 匹配不上任何日期格式，`parseResetDate` 返回 nil。只针对模型的每周行（`Fable only`）没有这个后缀，所以它的重置时间一直正常。把引擎的这几个函数抽出来用本机 Swift 5.6 编译，改前对两种新格式都返回 nil，改后分别为 13:30 和 12/18 07:00，旧格式结果不变。
@@ -12,7 +12,7 @@
 - **引擎补丁**：`Patches/EngineClaudeResetNote.patch`（已登记到 `patch_upstream.py`，排在 `EngineClaudeUsageScreen.patch` 之后），`normalizeResetInput` 取出时区后把 `·`/`•`/`|` 及之后的内容去掉。在干净的 v0.46.0（`git archive` 出 Vendor 三个仓库）上按 `patch_upstream.py` 全流程跑通，结果与手改的文件逐字节相同。引擎要 Swift 6.2，本机编不了：用户同意后推送 `fix/claude-reset-note`（提交 b325541），workflow_dispatch run 48690068303 成功，日志确认 `EngineClaudeResetNote.patch` 已应用、`Reset description regression` 和 23 个 SwiftPM 测试通过。artifact 用 `gh run download` 下载（外层 zip 里还有一层 `AIUsageBar-0.1.0.zip`，用 `ditto -x -k` 解开；`gh api …/zip` 会直接跟随跳转吐二进制，拿不到 Location）。
   - 同一时刻新旧引擎各跑一次 `usage --provider claude`：旧引擎 primary/secondary 的 `resetsAt` 都是空，新引擎为 05:30Z / 12-17 23:00Z，原文都是 `… · 1h 16m of 5h` / `… · day 1 of 7`。新引擎第一次跑时 CLI 给的原文是 `resets Dec 11, 1:30pm (Asia/Shanghai)`（带日期、小写、无附注），原因没查；两层解析都能读。
   - 以该 artifact 作 `AIUSAGEBAR_LOCAL_TEMPLATE_APP` 跑 `build_local_validation.sh`，安装 build 202612110947（09:50:07 启动），旧版备份 `/private/tmp/aiusagebar-install-backup.4KapNY/AIUsageBar.app`。第一次刷新（09:50:26）记下：5 小时 42%、重置 13:30，每周 6%、重置 12/18 07:00，诊断日志无警告。
-  - 发版前：把 `fix/claude-reset-note` 合入 main 并推送，之后这个分支可以删。
+  - main 已快进到这个分支并推送（用户同意），`fix/claude-reset-note` 本地和远端分支都还在，可以删。
 - 验证：新增 `Scripts/reset_description_regression.swift`（已挂进 `test_cost_history_parser.sh`：新旧格式、挤在一起的写法、年份跨越、过午夜、刚过的重置、窗口外、时区缩写、附注推算及其拒绝条件、解码时引擎日期优先、坏日期仍报错），`refresh_diagnostics_regression.swift` 新增未读到重置时间的警告/恢复用例；全套回归、`test_ui_contract.py`、`test_release_contract.py`、`test_monterey_patcher.py`、`test_smoke_contract.py`、`test_provider_auth.sh`、`git diff --check` 通过。用现装引擎的真实输出解码：5 小时 13:30、每周 12/18 07:00。`build_local_validation.sh` 通过，已安装 build 202612110919（09:22:55 启动），旧版备份 `/private/tmp/aiusagebar-install-backup.ertG5q/AIUsageBar.app`。新版第一次刷新（09:23:14）记下的读数：5 小时 35%、重置 13:30，每周 5%、重置 12/18 07:00；诊断日志没有新警告。
 - 12-10 20:12 到安装前那些没有重置时间的读数留在历史里，不补（`sameWindow` 会把有用量、无重置时间的读数归到相邻窗口）。
 

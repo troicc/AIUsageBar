@@ -9,10 +9,11 @@ private func require(_ condition: @autoclosure () -> Bool, _ message: String) {
     if !condition() { fail(message) }
 }
 
-private func claude(error: String? = nil, email: String? = "someone@example.com") -> ProviderSnapshot {
+private func claude(error: String? = nil, email: String? = "someone@example.com",
+                    fiveHour: RateWindow? = nil, weekly: RateWindow? = nil) -> ProviderSnapshot {
     let usage = error == nil
         ? UsageSnapshot(
-            primary: nil, secondary: nil, tertiary: nil, updatedAt: Date(),
+            primary: fiveHour, secondary: weekly, tertiary: nil, updatedAt: Date(),
             identity: nil, accountEmail: email, accountOrganization: nil, loginMethod: nil)
         : nil
     return ProviderSnapshot(
@@ -65,6 +66,24 @@ diagnostics.record(snapshots: [claude()])
 current = lines(diagnostics)
 require(current[5].contains("refresh FAILED #1 Timed out after 120 seconds"), "refresh failure")
 require(current[6].contains("refresh recovered after 1 failed refresh(es)"), "refresh recovery")
+
+// A Claude window in use without a reset time is logged with the text the CLI wrote, once when it starts
+// and once when it ends. An idle window (0%, no reset time) is normal and stays silent.
+let idle = RateWindow(usedPercent: 0, windowMinutes: 300, resetsAt: nil)
+let unread = RateWindow(usedPercent: 22, windowMinutes: 300, resetsAt: nil,
+                        resetDescription: "Resets sometime (Asia/Shanghai) · 37m of 5h")
+let read = RateWindow(usedPercent: 22, windowMinutes: 300, resetsAt: Date().addingTimeInterval(3600))
+let weekly = RateWindow(usedPercent: 3, windowMinutes: 10080, resetsAt: Date().addingTimeInterval(86400))
+diagnostics.record(snapshots: [claude(fiveHour: idle, weekly: weekly)])
+require(lines(diagnostics).count == 7, "idle window logged: \(lines(diagnostics))")
+diagnostics.record(snapshots: [claude(fiveHour: unread, weekly: weekly)])
+diagnostics.record(snapshots: [claude(fiveHour: unread, weekly: weekly)])
+diagnostics.record(snapshots: [claude(fiveHour: read, weekly: weekly)])
+current = lines(diagnostics)
+require(current.count == 9, "unread reset logged once at start and end: \(current)")
+require(current[7].contains("WARN reset time unreadable: 5-hour Resets sometime (Asia/Shanghai) · 37m of 5h"),
+        "warning keeps the CLI's text: \(current[7])")
+require(current[8].contains("reset times read again"), "recovery: \(current[8])")
 
 // The file is private and trimmed to its size limit, keeping whole lines.
 let permissions = (try? FileManager.default.attributesOfItem(atPath: diagnostics.fileURL.path)[.posixPermissions]) as? NSNumber

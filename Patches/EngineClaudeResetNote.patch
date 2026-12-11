@@ -1,0 +1,15 @@
+diff --git a/Sources/CodexBarCore/Providers/Claude/ClaudeStatusProbe.swift b/Sources/CodexBarCore/Providers/Claude/ClaudeStatusProbe.swift
+--- a/Sources/CodexBarCore/Providers/Claude/ClaudeStatusProbe.swift
++++ b/Sources/CodexBarCore/Providers/Claude/ClaudeStatusProbe.swift
+@@ -1191,6 +1191,11 @@
+             options: .regularExpression)
+ 
+         let timeZone = self.extractTimeZone(from: &raw)
++        // Claude Code 2.1.345+ follows the time with a note on the window ("1:30pm (Asia/Shanghai) · 37m of 5h",
++        // "Dec 18, 7am (Asia/Shanghai) · day 1 of 7"). The note is not part of the time; left in, no format matched.
++        if let note = raw.range(of: #"\s*[·•|].*$"#, options: .regularExpression) {
++            raw.removeSubrange(note)
++        }
+         raw = raw.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+             .trimmingCharacters(in: .whitespacesAndNewlines)
+         return raw.isEmpty ? nil : (raw, timeZone)

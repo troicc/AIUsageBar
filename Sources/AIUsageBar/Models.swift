@@ -377,10 +377,190 @@ struct RateWindow: Decodable, Hashable {
     let usedPercent: Double?
     let windowMinutes: Double?
     let resetsAt: Date?
+    /// The provider's own reset text, as the engine read it ("Resets 1:30pm (Asia/Shanghai) · 37m of 5h").
+    var resetDescription: String? = nil
 
     var remainingPercent: Double? {
         guard let usedPercent = usedPercent else { return nil }
         return max(0, min(100, 100 - usedPercent))
+    }
+}
+
+// In an extension so the memberwise initializer stays available.
+extension RateWindow {
+    private enum DecodingKeys: String, CodingKey {
+        case usedPercent, windowMinutes, resetsAt, resetDescription
+    }
+
+    /// The engine sends the reset time twice: as a date, and as the text the provider showed. When it could not
+    /// turn the text into a date (Claude Code 2.1.345 added "· 37m of 5h" after the time, and the engine gave
+    /// up on the whole line), the date is read from the text here. Engine output is decoded as soon as the
+    /// engine exits, so "now" is the moment the text was read.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: DecodingKeys.self)
+        let usedPercent = try container.decodeIfPresent(Double.self, forKey: .usedPercent)
+        let windowMinutes = try container.decodeIfPresent(Double.self, forKey: .windowMinutes)
+        var resetsAt = try container.decodeIfPresent(Date.self, forKey: .resetsAt)
+        let description = (try? container.decodeIfPresent(String.self, forKey: .resetDescription)) ?? nil
+        if resetsAt == nil {
+            resetsAt = ResetDescriptionParser.resetDate(from: description, windowMinutes: windowMinutes)
+        }
+        self.init(usedPercent: usedPercent, windowMinutes: windowMinutes, resetsAt: resetsAt,
+                  resetDescription: description)
+    }
+}
+
+/// Reads a reset time out of the text a provider shows for a quota window, such as
+/// "Resets 1:30pm (Asia/Shanghai) · 37m of 5h", "Resets Dec 18, 7am (Asia/Shanghai) · day 1 of 7"
+/// or "Resets in 4h 21m". Anything after a "·", "•" or "|" is a note on the window, not part of the time.
+/// A time without a date, or a date without a year, is placed at its occurrence that falls within one window
+/// of now, preferring the next one; text it cannot place that way gives nil rather than a guess.
+enum ResetDescriptionParser {
+    static func resetDate(from text: String?, windowMinutes: Double?, now: Date = Date()) -> Date? {
+        guard let text = text,
+              let resetWord = text.range(of: #"(?i)\bresets?\b:?"#, options: .regularExpression)
+        else { return nil }
+        let window = windowMinutes.flatMap { $0 > 0 ? $0 * 60 : nil }
+        // Unknown window: accept anything up to a month away.
+        let horizon = window ?? 31 * 86_400
+
+        var body = String(text[resetWord.upperBound...])
+        let timeZone = extractTimeZone(from: &body)
+        var note = ""
+        if let separator = body.range(of: #"[·•|]"#, options: .regularExpression) {
+            note = String(body[separator.upperBound...])
+            body = String(body[..<separator.lowerBound])
+        }
+        body = normalize(body)
+
+        if let date = relativeDate(body, now: now), date.timeIntervalSince(now) <= horizon + 600 {
+            return date
+        }
+        if let date = absoluteDate(body, timeZone: timeZone ?? .current, now: now, horizon: horizon) {
+            return date
+        }
+        return elapsedDate(note, window: window, now: now)
+    }
+
+    private static func extractTimeZone(from text: inout String) -> TimeZone? {
+        guard let range = text.range(of: #"\(([^)]+)\)"#, options: .regularExpression) else { return nil }
+        let name = text[range].trimmingCharacters(in: CharacterSet(charactersIn: "() "))
+        text.removeSubrange(range)
+        return TimeZone(identifier: name) ?? TimeZone(abbreviation: name)
+    }
+
+    private static func normalize(_ text: String) -> String {
+        var value = " " + text + " "
+        value = value.replacingOccurrences(of: #"(?i)\s(at|on)\s"#, with: " ", options: .regularExpression)
+        // "Dec18" -> "Dec 18", "18,7am" -> "18, 7am", "1:30 PM" -> "1:30pm"
+        value = value.replacingOccurrences(of: #"(?i)\b([a-z]{3})(\d)"#, with: "$1 $2", options: .regularExpression)
+        value = value.replacingOccurrences(of: #",(\d)"#, with: ", $1", options: .regularExpression)
+        value = value.replacingOccurrences(of: #"(?i)(\d)\s+([ap]m)\b"#, with: "$1$2", options: .regularExpression)
+        value = value.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        return value.trimmingCharacters(in: CharacterSet(charactersIn: " ,"))
+    }
+
+    /// "in 4h 21m", "in 2 days 3 hours"
+    private static func relativeDate(_ text: String, now: Date) -> Date? {
+        guard text.range(of: #"(?i)^in\s+\d"#, options: .regularExpression) != nil else { return nil }
+        let seconds = durationSeconds(text)
+        return seconds > 0 ? now.addingTimeInterval(seconds) : nil
+    }
+
+    private static func durationSeconds(_ text: String) -> TimeInterval {
+        let pattern = #"(?i)(\d+)\s*(d|days?|h|hrs?|hours?|m|mins?|minutes?)\b"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return 0 }
+        var seconds: TimeInterval = 0
+        for match in regex.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+            guard let numberRange = Range(match.range(at: 1), in: text),
+                  let unitRange = Range(match.range(at: 2), in: text),
+                  let number = Double(text[numberRange]) else { continue }
+            switch text[unitRange].lowercased().first {
+            case "d": seconds += number * 86_400
+            case "h": seconds += number * 3_600
+            default: seconds += number * 60
+            }
+        }
+        return seconds
+    }
+
+    private static let datedFormats = [
+        "MMM d, yyyy h:mma", "MMM d, yyyy ha", "MMM d yyyy h:mma", "MMM d yyyy ha",
+        "MMM d, h:mma", "MMM d, ha", "MMM d h:mma", "MMM d ha", "MMM d, HH:mm", "MMM d HH:mm",
+    ]
+    private static let timeFormats = ["h:mma", "ha", "HH:mm"]
+
+    private static func absoluteDate(_ text: String, timeZone: TimeZone, now: Date, horizon: TimeInterval) -> Date? {
+        guard !text.isEmpty else { return nil }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = timeZone
+        formatter.isLenient = false
+        // Yearless dates parse into a leap year so Feb 29 is not rejected.
+        formatter.defaultDate = calendar.date(from: DateComponents(year: 2000, month: 1, day: 1))
+
+        var candidates: [DateComponents] = []
+        let thisYear = calendar.component(.year, from: now)
+        if let parsed = parse(text, formats: datedFormats, formatter: formatter) {
+            let parts = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: parsed)
+            let years = text.range(of: #"\b\d{4}\b"#, options: .regularExpression) != nil
+                ? [parts.year ?? thisYear]
+                : [thisYear - 1, thisYear, thisYear + 1]
+            candidates = years.map {
+                DateComponents(year: $0, month: parts.month, day: parts.day, hour: parts.hour, minute: parts.minute)
+            }
+        } else if let parsed = parse(text, formats: timeFormats, formatter: formatter) {
+            let parts = calendar.dateComponents([.hour, .minute], from: parsed)
+            let today = calendar.startOfDay(for: now)
+            candidates = (-1...1).compactMap { offset in
+                guard let day = calendar.date(byAdding: .day, value: offset, to: today) else { return nil }
+                var components = calendar.dateComponents([.year, .month, .day], from: day)
+                components.hour = parts.hour
+                components.minute = parts.minute
+                return components
+            }
+        }
+
+        let dates = candidates.compactMap { components -> Date? in
+            guard let date = calendar.date(from: components),
+                  calendar.component(.day, from: date) == components.day else { return nil }
+            return date
+        }.sorted()
+        // The next occurrence if it is within one window; otherwise one that passed within the last window,
+        // which is a reset the provider has not shown as done yet.
+        if let next = dates.first(where: { $0 >= now }), next.timeIntervalSince(now) <= horizon + 600 {
+            return next
+        }
+        return dates.last(where: { $0 < now && now.timeIntervalSince($0) <= horizon })
+    }
+
+    private static func parse(_ text: String, formats: [String], formatter: DateFormatter) -> Date? {
+        for format in formats {
+            formatter.dateFormat = format
+            if let date = formatter.date(from: text) { return date }
+        }
+        return nil
+    }
+
+    /// "37m of 5h", "2h 5m of 5h": how far into the window the provider says we are. Read only when the time
+    /// itself could not be, and only when the window it names is this one. Minute precision.
+    private static func elapsedDate(_ text: String, window: TimeInterval?, now: Date) -> Date? {
+        guard let window = window,
+              let range = text.range(of: #"(?i)^\s*([\d\s dhm]+?)\s+of\s+(\d+)\s*(h|hours?|d|days?)\b"#,
+                                     options: .regularExpression)
+        else { return nil }
+        let match = String(text[range])
+        guard let ofRange = match.range(of: #"(?i)\s+of\s+"#, options: .regularExpression) else { return nil }
+        let elapsedText = String(match[..<ofRange.lowerBound])
+        // A bare number ("37 of 5h") has no unit to go by.
+        guard elapsedText.range(of: #"(?i)\d\s*[dhm]"#, options: .regularExpression) != nil else { return nil }
+        let elapsed = durationSeconds(elapsedText)
+        let total = durationSeconds(String(match[ofRange.upperBound...]))
+        guard total > 0, abs(total - window) < 60, elapsed <= total else { return nil }
+        let reset = now.addingTimeInterval(total - elapsed)
+        return Date(timeIntervalSinceReferenceDate: (reset.timeIntervalSinceReferenceDate / 60).rounded() * 60)
     }
 }
 

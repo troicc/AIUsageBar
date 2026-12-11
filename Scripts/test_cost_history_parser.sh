@@ -25,6 +25,16 @@ swiftc \
   -o "$TMP/quota-trend-regression"
 "$TMP/quota-trend-regression"
 
+cp "$ROOT/Scripts/reset_description_regression.swift" "$TMP/main.swift"
+swiftc \
+  -module-cache-path "$MODULE_CACHE" \
+  "$ROOT/Sources/AIUsageBar/Models.swift" \
+  "$ROOT/Sources/AIUsageBar/JSONHelpers.swift" \
+  "$ROOT"/Sources/AIUsageBar/L10n*.swift \
+  "$TMP/main.swift" \
+  -o "$TMP/reset-description-regression"
+"$TMP/reset-description-regression"
+
 cp "$ROOT/Scripts/local_spend_history_regression.swift" "$TMP/main.swift"
 swiftc \
   -module-cache-path "$MODULE_CACHE" \

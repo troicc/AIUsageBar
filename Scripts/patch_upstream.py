@@ -356,6 +356,7 @@ def main() -> None:
     apply_optional_patch(codexbar, patch_dir / "EngineClaudeWorkspaceTrust.patch")
     apply_optional_patch(codexbar, patch_dir / "EngineAntigravityPrintUsage.patch")
     apply_optional_patch(codexbar, patch_dir / "EngineClaudeUsageScreen.patch")
+    apply_optional_patch(codexbar, patch_dir / "EngineClaudeResetNote.patch")
     apply_optional_patch(sweet, patch_dir / "SweetCookieKit.patch")
     apply_optional_patch(commander, patch_dir / "Commander.patch")
 

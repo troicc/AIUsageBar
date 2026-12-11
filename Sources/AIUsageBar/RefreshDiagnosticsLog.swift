@@ -17,6 +17,8 @@ final class RefreshDiagnosticsLog {
     private var failures: [String: Int] = [:]
     private var refreshFailures = 0
     private var claudeIdentityMissing = false
+    /// Claude windows last seen in use without a reset time, by window label.
+    private var claudeResetMissing: [String] = []
     private let timestampFormatter: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter()
         formatter.timeZone = .current
@@ -59,13 +61,32 @@ final class RefreshDiagnosticsLog {
                 lines.append("\(label) recovered after \(count) failed refresh(es)")
             }
 
-            guard snapshot.provider == "claude", snapshot.error == nil, snapshot.usage != nil else { continue }
+            guard snapshot.provider == "claude", snapshot.error == nil, let usage = snapshot.usage else { continue }
             let missing = snapshot.claudeQuotaAccountKey == nil
             if missing != claudeIdentityMissing {
                 claudeIdentityMissing = missing
                 lines.append(missing
                     ? "\(label) WARN no account identity (claude auth status unavailable); quota history is not recorded"
                     : "\(label) account identity available again; quota history recording resumed")
+            }
+
+            // A window in use always has a reset time. Without one the trend has no window and no forecast, which
+            // so far has always meant Claude Code changed how it writes the time: keep the text it wrote.
+            let unread = [("5-hour", usage.primary), ("weekly", usage.secondary)].filter { _, window in
+                guard let window = window, let used = window.usedPercent else { return false }
+                return used > 0 && window.resetsAt == nil
+            }
+            let unreadNames = unread.map(\.0)
+            if unreadNames != claudeResetMissing {
+                if unreadNames.isEmpty {
+                    lines.append("\(label) reset times read again")
+                } else {
+                    let details = unread.map { name, window in
+                        "\(name) \(Self.sanitized(window?.resetDescription ?? "no reset text", limit: 120))"
+                    }
+                    lines.append("\(label) WARN reset time unreadable: \(details.joined(separator: "; "))")
+                }
+                claudeResetMissing = unreadNames
             }
         }
         append(lines, now: now)

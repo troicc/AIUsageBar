@@ -13,6 +13,7 @@ struct ProviderSnapshot: Decodable, Hashable, Identifiable {
     let rawJSON: String?
     // Display-only fallback: do not re-key existing local history when CLI metadata appears.
     var cliAccountStatus: ClaudeCLIAccountStatus? = nil
+    var antigravityCLIAccountStatus: AntigravityCLIAccountStatus? = nil
     /// Antigravity: the quota pool used most lately (from local quota
     /// history), which represents the account in compact UI.
     var preferredQuotaPoolID: String? = nil
@@ -77,13 +78,22 @@ struct ProviderSnapshot: Decodable, Hashable, Identifiable {
         case let (_, organization?):
             return organization
         default:
-            return cliAccountStatus?.email
+            return cliAccountStatus?.email ?? antigravityCLIAccountStatus?.email
         }
     }
 
     var planDisplayName: String? {
         if let explicit = Self.firstNonEmpty([plan]) { return explicit }
-        guard ["claude", "codex"].contains(provider.lowercased()) else { return nil }
+        let lowerProvider = provider.lowercased()
+        if lowerProvider == "antigravity" {
+            guard let value = Self.firstNonEmpty([
+                usage?.identity?.loginMethod,
+                usage?.loginMethod,
+                antigravityCLIAccountStatus?.planTier,
+            ]) else { return nil }
+            return Self.normalizedAntigravityPlan(value)
+        }
+        guard ["claude", "codex"].contains(lowerProvider) else { return nil }
         guard let value = Self.firstNonEmpty([
             usage?.identity?.loginMethod, usage?.loginMethod, cliAccountStatus?.subscriptionType,
         ]) else { return nil }
@@ -95,6 +105,23 @@ struct ProviderSnapshot: Decodable, Hashable, Identifiable {
                      "business": "Business", "enterprise": "Enterprise", "edu": "Edu"]
         // loginMethod also carries authentication mechanisms; these are not plans.
         return names[key]
+    }
+
+    private static func normalizedAntigravityPlan(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let key = trimmed.lowercased()
+        let authMechanisms: Set<String> = [
+            "oauth", "google oauth", "cli", "local", "api", "api key", "apikey",
+            "cookie", "browser", "sso", "enterprise sso", "wif", "adc", "none", "unknown",
+        ]
+        if authMechanisms.contains(key) { return nil }
+        let tierAliases: [String: String] = [
+            "free-tier": "Free",
+            "standard-tier": "Standard",
+            "legacy-tier": "Legacy",
+        ]
+        return tierAliases[key] ?? trimmed
     }
 
     private var accountName: String? {
@@ -315,6 +342,125 @@ struct ClaudeCLIAccountStatus: Decodable, Hashable {
             result.cliAccountStatus = status
             return result
         }
+    }
+}
+
+struct AntigravityCLIAccountStatus: Hashable, Sendable {
+    let email: String?
+    let planTier: String?
+    let authMethod: String?
+    let version: String?
+
+    init(email: String?, planTier: String?, authMethod: String? = nil, version: String? = nil) {
+        self.email = Self.trimmedNonEmpty(email)
+        self.planTier = Self.trimmedNonEmpty(planTier)
+        self.authMethod = Self.trimmedNonEmpty(authMethod)
+        self.version = Self.trimmedNonEmpty(version)
+    }
+
+    var isEmpty: Bool { email == nil && planTier == nil }
+    var isComplete: Bool { email != nil && planTier != nil }
+
+    static func parseStatusLinePayload(_ data: Data) -> (status: Self, agentState: String?)? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        let email = stringField(root["email"])
+            ?? (root["account"] as? [String: Any]).flatMap { stringField($0["email"]) }
+            ?? (root["user"] as? [String: Any]).flatMap { stringField($0["email"]) }
+        let planTier = stringField(root["plan_tier"])
+            ?? stringField(root["planTier"])
+            ?? stringField(root["user_tier"])
+            ?? stringField(root["tier"])
+            ?? (root["user_tier"] as? [String: Any]).flatMap { stringField($0["name"]) }
+            ?? (root["userTier"] as? [String: Any]).flatMap { stringField($0["name"]) }
+        let version = stringField(root["version"])
+        let agentState = stringField(root["agent_state"]) ?? stringField(root["agentState"])
+        return (Self(email: email, planTier: planTier, version: version), agentState)
+    }
+
+    static func fromStatusLineJSON(_ data: Data) -> Self? {
+        guard let parsed = parseStatusLinePayload(data), !parsed.status.isEmpty else { return nil }
+        return parsed.status
+    }
+
+    /// Parses `agy login --status` output, e.g. `Signed in as user@example.com (Google OAuth).`.
+    static func fromLoginStatus(_ output: String) -> Self? {
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let range = line.range(of: "Signed in as ", options: [.caseInsensitive]) else { continue }
+            var remainder = String(line[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if remainder.hasSuffix(".") {
+                remainder.removeLast()
+                remainder = remainder.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            var authMethod: String?
+            if let openParen = remainder.lastIndex(of: "("),
+               let closeParen = remainder.lastIndex(of: ")"),
+               openParen < closeParen
+            {
+                let method = remainder[remainder.index(after: openParen)..<closeParen]
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !method.isEmpty { authMethod = method }
+                remainder = String(remainder[..<openParen]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            guard !remainder.isEmpty,
+                  remainder.contains("@"),
+                  remainder.rangeOfCharacter(from: .whitespacesAndNewlines) == nil
+            else { continue }
+            return Self(email: remainder, planTier: nil, authMethod: authMethod)
+        }
+        return nil
+    }
+
+    static func merged(primary: Self?, fallback: Self?) -> Self? {
+        guard let primary = primary else { return fallback }
+        guard let fallback = fallback else { return primary }
+        // Never mix fields from two different accounts.
+        if let primaryEmail = primary.email, let fallbackEmail = fallback.email,
+           primaryEmail.caseInsensitiveCompare(fallbackEmail) != .orderedSame
+        {
+            return primary
+        }
+        let combined = Self(
+            email: primary.email ?? fallback.email,
+            planTier: primary.planTier ?? fallback.planTier,
+            authMethod: primary.authMethod ?? fallback.authMethod,
+            version: primary.version ?? fallback.version)
+        return combined.isEmpty ? nil : combined
+    }
+
+    static func enrich(_ snapshots: [ProviderSnapshot], status: Self) -> [ProviderSnapshot] {
+        guard !status.isEmpty,
+              snapshots.filter({ $0.provider == "antigravity" }).count == 1
+        else { return snapshots }
+        return snapshots.map { snapshot in
+            guard snapshot.provider == "antigravity",
+                  snapshot.error == nil,
+                  snapshot.usage != nil
+            else { return snapshot }
+            let lowerSource = snapshot.source?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            guard !lowerSource.contains("oauth"), !lowerSource.contains("admin") else { return snapshot }
+            let reportedEmail = snapshot.usage?.identity?.accountEmail
+                ?? snapshot.usage?.accountEmail
+                ?? snapshot.account
+            if let reportedEmail = Self.trimmedNonEmpty(reportedEmail),
+               let statusEmail = status.email,
+               reportedEmail.caseInsensitiveCompare(statusEmail) != .orderedSame
+            {
+                return snapshot
+            }
+            var result = snapshot
+            result.antigravityCLIAccountStatus = status
+            return result
+        }
+    }
+
+    private static func trimmedNonEmpty(_ value: String?) -> String? {
+        guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
+        return value
+    }
+
+    private static func stringField(_ value: Any?) -> String? {
+        trimmedNonEmpty(value as? String)
     }
 }
 
@@ -737,6 +883,7 @@ enum ProviderCatalog {
             "claude": "https://status.anthropic.com",
             "cursor": "https://status.cursor.com",
             "gemini": "https://status.cloud.google.com",
+            "antigravity": "https://www.google.com/appsstatus/dashboard/products/npdyhgECDJ6tB66MxXyo/history",
             "copilot": "https://www.githubstatus.com",
             "zai": "https://status.z.ai",
             "openrouter": "https://status.openrouter.ai",

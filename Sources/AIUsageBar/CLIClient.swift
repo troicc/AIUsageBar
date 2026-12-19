@@ -36,6 +36,11 @@ actor CLIClient {
     /// rarely changes, so reuse the answer for a while.
     private var claudeIdentityCache: (fetchedAt: Date, stdout: String)?
     private static let claudeIdentityTTL: TimeInterval = 10 * 60
+    /// `agy` status-line / login status identity probe cache.
+    private var antigravityIdentityCache: (fetchedAt: Date, status: AntigravityCLIAccountStatus?)?
+    private static let antigravityIdentityCompleteTTL: TimeInterval = 30 * 60
+    private static let antigravityIdentityPartialTTL: TimeInterval = 5 * 60
+    private static let antigravityIdentityFailureTTL: TimeInterval = 2 * 60
 
     init(
         bundle: Bundle = .main,
@@ -66,13 +71,20 @@ actor CLIClient {
         }
         do {
             let snapshots = try Self.decodeSnapshots(result.stdout)
-            // Only enrich the local Claude CLI source, never OAuth/browser or multiple accounts.
-            if snapshots.filter({ $0.provider == "claude" }).count == 1,
-               snapshots.contains(where: { $0.provider == "claude" && $0.source == "claude" && $0.error == nil }),
-               let identity = await claudeIdentityJSON() {
-                return ClaudeCLIAccountStatus.enrich(snapshots, json: identity)
+            // Only enrich single local CLI accounts, never OAuth/browser or multiple accounts.
+            let needsClaudeIdentity = snapshots.filter({ $0.provider == "claude" }).count == 1 &&
+                snapshots.contains(where: { $0.provider == "claude" && $0.source == "claude" && $0.error == nil })
+            let needsAntigravityIdentity = Self.shouldEnrichAntigravityIdentity(snapshots)
+            async let claudeIdentity = needsClaudeIdentity ? claudeIdentityJSON() : nil
+            async let antigravityIdentity = needsAntigravityIdentity ? antigravityIdentityStatus() : nil
+            var enriched = snapshots
+            if let identity = await claudeIdentity {
+                enriched = ClaudeCLIAccountStatus.enrich(enriched, json: identity)
             }
-            return snapshots
+            if let status = await antigravityIdentity {
+                enriched = AntigravityCLIAccountStatus.enrich(enriched, status: status)
+            }
+            return enriched
         } catch {
             if result.status != 0 {
                 throw ClientError.commandFailed(result.status, result.stderr.isEmpty ? result.stdout : result.stderr)
@@ -90,6 +102,35 @@ actor CLIClient {
         else { return nil }
         claudeIdentityCache = (now, result.stdout)
         return result.stdout
+    }
+
+    private static func shouldEnrichAntigravityIdentity(_ snapshots: [ProviderSnapshot]) -> Bool {
+        let antigravity = snapshots.filter { $0.provider == "antigravity" }
+        guard antigravity.count == 1,
+              let snapshot = antigravity.first,
+              snapshot.error == nil,
+              snapshot.usage != nil
+        else { return false }
+        let lowerSource = snapshot.source?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        guard !lowerSource.contains("oauth"), !lowerSource.contains("admin") else { return false }
+        return snapshot.accountDisplayName == nil || snapshot.planDisplayName == nil
+    }
+
+    private func antigravityIdentityStatus(now: Date = Date()) async -> AntigravityCLIAccountStatus? {
+        if let cached = antigravityIdentityCache {
+            let ttl: TimeInterval
+            if let status = cached.status {
+                ttl = status.isComplete ? Self.antigravityIdentityCompleteTTL : Self.antigravityIdentityPartialTTL
+            } else {
+                ttl = Self.antigravityIdentityFailureTTL
+            }
+            if now.timeIntervalSince(cached.fetchedAt) < ttl {
+                return cached.status
+            }
+        }
+        let status = await AntigravityCLIIdentityProbe.probe(environment: Self.loginEnvironment())
+        antigravityIdentityCache = (Date(), status)
+        return status
     }
 
     /// Returns provider-specific usage/cost JSON for the graphical dashboard.

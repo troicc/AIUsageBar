@@ -194,6 +194,13 @@ enum UIGallery {
                 copy.cliAccountStatus = try? JSONDecoder().decode(ClaudeCLIAccountStatus.self, from: data)
             }
         }
+        if let status = snapshot.antigravityCLIAccountStatus {
+            copy.antigravityCLIAccountStatus = AntigravityCLIAccountStatus(
+                email: status.email.map { _ in placeholder },
+                planTier: status.planTier,
+                authMethod: status.authMethod,
+                version: status.version)
+        }
         return copy
     }
     @MainActor

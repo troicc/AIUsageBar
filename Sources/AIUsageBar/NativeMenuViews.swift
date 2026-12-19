@@ -56,6 +56,8 @@ struct NativeMenuHeaderView: View {
                             .font(.system(size: 9, weight: .bold))
                             .tracking(0.6)
                             .foregroundColor(providerID.map(ProviderBrand.color(for:)) ?? .accentColor)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                     }
                 }
                 Text(subtitle)

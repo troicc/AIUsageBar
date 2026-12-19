@@ -193,8 +193,9 @@ do {
     require(payload.last30DaysTokens == 5150, "expected deduplicated 4500 + 650 = 5150 tokens, got \(String(describing: payload.last30DaysTokens))")
     require(payload.sessionTokens == 650, "expected today tokens = 650")
     require(payload.last30DaysCostUSD == nil, "Gemini 4 models must stay unpriced")
-    require(payload.last30DaysCostEstimate.knownCost == nil, "Gemini 4 knownCost must be nil")
-    require(payload.last30DaysCostEstimate.unpricedModels == ["gemini-4-argon", "gemini-4-carbon"], "unpriced models list mismatch")
+    let thirtyDayEstimate = payload.costEstimate(dayCount: 30, now: fixedNow, calendar: utcCalendar)
+    require(thirtyDayEstimate.knownCost == nil, "Gemini 4 knownCost must be nil")
+    require(thirtyDayEstimate.unpricedModels == ["gemini-4-argon", "gemini-4-carbon"], "unpriced models list mismatch")
 
     let json = AntigravityLocalUsage.supplementJSON(environment: ["HOME": home.path], now: fixedNow, calendar: utcCalendar)
     let snapshot = ProviderSnapshot(
@@ -241,10 +242,11 @@ do {
     let json = AntigravityLocalUsage.supplementJSON(environment: ["HOME": home.path], now: fixedNow, calendar: utcCalendar)
     let payload = CostHistoryPayloadParser.payload(provider: "antigravity", fromJSON: json)!
     let expectedKnown = 0.016 + 0.00002682 + 0.0082
-    let actualKnown = payload.last30DaysCostEstimate.knownCost ?? .nan
+    let pricedEstimate = payload.costEstimate(dayCount: 30, now: fixedNow, calendar: utcCalendar)
+    let actualKnown = pricedEstimate.knownCost ?? .nan
     require(abs(actualKnown - expectedKnown) < 1e-10, "priced subtotal mismatch: \(actualKnown) vs \(expectedKnown)")
-    require(payload.last30DaysCostEstimate.isPartial, "mixed priced + Gemini 4 must be marked partial")
-    require(payload.last30DaysCostEstimate.unpricedModels == ["gemini-4-carbon"], "expected only gemini-4-carbon unpriced")
+    require(pricedEstimate.isPartial, "mixed priced + Gemini 4 must be marked partial")
+    require(pricedEstimate.unpricedModels == ["gemini-4-carbon"], "expected only gemini-4-carbon unpriced")
 }
 
 // 4. Contradictory copied rows are withheld rather than publishing corrupted totals.
@@ -521,6 +523,158 @@ do {
     require((activityAttrs[.posixPermissions] as? NSNumber)?.intValue == 0o600, "activity file must be 0600")
     require(!String(decoding: try! Data(contentsOf: activityFile), as: UTF8.self).contains("zai::"),
             "activity file must key accounts by hash")
+}
+
+// 9. Antigravity CLI identity/tier enrichment, plan normalization, idle window deduplication, and probe.
+do {
+    let statusLineData = Data("""
+    {"version":"1.6.1","product":"antigravity","agent_state":"initializing","plan_tier":"Google AI Pro","email":"alice@example.com"}
+    """.utf8)
+    let parsed = AntigravityCLIAccountStatus.parseStatusLinePayload(statusLineData)
+    require(parsed?.status.email == "alice@example.com", "statusLine email mismatch")
+    require(parsed?.status.planTier == "Google AI Pro", "statusLine plan_tier mismatch")
+    require(parsed?.status.version == "1.6.1", "statusLine version mismatch")
+    require(parsed?.agentState == "initializing", "statusLine agent_state mismatch")
+    require(parsed?.status.isComplete == true, "statusLine status should be complete")
+
+    let loginText = """
+    W1219 20:20:39 admin_settings.go: warning line
+    Signed in as alice@example.com (Google OAuth).
+    """
+    let fromLogin = AntigravityCLIAccountStatus.fromLoginStatus(loginText)
+    require(fromLogin?.email == "alice@example.com", "login --status email mismatch")
+    require(fromLogin?.authMethod == "Google OAuth", "login --status authMethod mismatch")
+    require(fromLogin?.planTier == nil, "login --status has no tier")
+    require(AntigravityCLIAccountStatus.fromLoginStatus("Not signed in.") == nil, "unsigned output must return nil")
+
+    let partial = AntigravityCLIAccountStatus(email: nil, planTier: "Google AI Ultra")
+    let merged = AntigravityCLIAccountStatus.merged(primary: partial, fallback: fromLogin)
+    require(merged?.email == "alice@example.com" && merged?.planTier == "Google AI Ultra",
+            "merged must combine missing fields")
+    let differentEmail = AntigravityCLIAccountStatus(email: "bob@example.com", planTier: nil)
+    let noMix = AntigravityCLIAccountStatus.merged(primary: AntigravityCLIAccountStatus(email: "alice@example.com", planTier: nil),
+                                                   fallback: differentEmail)
+    require(noMix?.email == "alice@example.com" && noMix?.planTier == nil, "merged must not mix different accounts")
+
+    // Real agy 1.6.1 shape: idle Claude/GPT windows omit resetsAt.
+    let rawAgy = """
+    {"provider":"antigravity","source":"cli","usage":{
+      "primary":{"usedPercent":10.2,"windowMinutes":300,"resetsAt":"2026-12-19T16:49:10Z"},
+      "secondary":{"usedPercent":0,"windowMinutes":300},
+      "extraRateWindows":[
+        {"id":"antigravity-quota-summary-gemini-5h","title":"Gemini 5-hour","window":{"usedPercent":10.2,"windowMinutes":300,"resetsAt":"2026-12-19T16:49:10Z"}},
+        {"id":"antigravity-quota-summary-gemini-weekly","title":"Gemini weekly","window":{"usedPercent":9.8,"windowMinutes":10080,"resetsAt":"2026-12-21T11:47:14Z"}},
+        {"id":"antigravity-quota-summary-3p-5h","title":"Claude/GPT 5-hour","window":{"usedPercent":0,"windowMinutes":300}},
+        {"id":"antigravity-quota-summary-3p-weekly","title":"Claude/GPT weekly","window":{"usedPercent":0,"windowMinutes":10080}}
+      ],
+      "identity":{"providerID":"antigravity"}
+    }}
+    """
+    let original = try! CLIClient.decodeSnapshots(rawAgy)
+    let enrichedList = AntigravityCLIAccountStatus.enrich(original, status: parsed!.status)
+    let enriched = enrichedList[0]
+    require(enriched.accountDisplayName == "alice@example.com", "enriched accountDisplayName must be email")
+    require(enriched.planDisplayName == "Google AI Pro", "enriched planDisplayName must be Google AI Pro")
+    require(enriched.id == original[0].id, "enrichment must not re-key snapshot.id")
+    require(enriched.antigravityQuotaAccountKey == original[0].antigravityQuotaAccountKey,
+            "enrichment must not re-key existing antigravity quota history")
+    require(SubscriptionTiming.preferenceKey(for: enriched) != SubscriptionTiming.preferenceKey(for: original[0]),
+            "subscription date key should scope to the identified account")
+    require(ProviderCatalog.statusURL(for: "antigravity") != nil, "antigravity status URL must be registered")
+
+    // Idle generic secondary ("5 hours", resetsAt == nil) must be dropped as duplicate of Claude/GPT 5-hour.
+    let dashboard = DashboardParser.dashboard(snapshot: enriched)
+    require(dashboard.accountLabel == "alice@example.com", "dashboard accountLabel mismatch")
+    require(dashboard.planLabel == "Google AI Pro", "dashboard planLabel mismatch")
+    require(dashboard.statusURL != nil, "dashboard statusURL should fall back to catalog")
+    require(dashboard.quotas.count == 4, "expected 4 deduplicated scoped lanes, got \(dashboard.quotas.map(\.title))")
+    require(!dashboard.quotas.contains(where: { $0.title == L("5 hours") }),
+            "generic duplicate 5 hours lane must be dropped even when resetsAt is nil")
+
+    // Isolation guards: OAuth, admin, multiple accounts, or mismatched email must not be enriched.
+    let oauthSnap = try! CLIClient.decodeSnapshots(rawAgy.replacingOccurrences(of: "\"source\":\"cli\"", with: "\"source\":\"oauth\""))
+    require(AntigravityCLIAccountStatus.enrich(oauthSnap, status: parsed!.status) == oauthSnap, "oauth must not be enriched")
+    let adminSnap = try! CLIClient.decodeSnapshots(rawAgy.replacingOccurrences(of: "\"source\":\"cli\"", with: "\"source\":\"admin\""))
+    require(AntigravityCLIAccountStatus.enrich(adminSnap, status: parsed!.status) == adminSnap, "admin must not be enriched")
+    require(AntigravityCLIAccountStatus.enrich(original + original, status: parsed!.status) == original + original,
+            "multi-account must not be enriched")
+    let otherEmail = try! CLIClient.decodeSnapshots("""
+    {"provider":"antigravity","source":"cli","account":"other@example.com","usage":{"primary":{"usedPercent":5,"windowMinutes":300}}}
+    """)
+    require(AntigravityCLIAccountStatus.enrich(otherEmail, status: parsed!.status) == otherEmail,
+            "mismatched reported email must not be enriched")
+
+    // Plan normalization: accepts engine loginMethod, filters auth mechanism labels, normalizes tier IDs.
+    let fromLoginMethod = try! CLIClient.decodeSnapshots("""
+    {"provider":"antigravity","source":"app","usage":{"identity":{"loginMethod":"Google AI Ultra"}}}
+    """)[0]
+    require(fromLoginMethod.planDisplayName == "Google AI Ultra", "engine loginMethod plan must surface for antigravity")
+    let authOnly = try! CLIClient.decodeSnapshots("""
+    {"provider":"antigravity","source":"oauth","usage":{"identity":{"loginMethod":"Google OAuth"}}}
+    """)[0]
+    require(authOnly.planDisplayName == nil, "auth mechanism label must not be shown as plan")
+    let freeTier = try! CLIClient.decodeSnapshots("""
+    {"provider":"antigravity","source":"oauth","usage":{"identity":{"loginMethod":"free-tier"}}}
+    """)[0]
+    require(freeTier.planDisplayName == "Free", "free-tier should normalize to Free")
+
+    // End-to-end probe against fake `agy` scripts: statusLine path and login --status fallback.
+    let probeDir = root.appendingPathComponent("fake-agy", isDirectory: true)
+    try! FileManager.default.createDirectory(at: probeDir, withIntermediateDirectories: true)
+    let fakeStatusLineAgy = probeDir.appendingPathComponent("agy-statusline")
+    let fakeStatusLineScript = """
+    #!/bin/sh
+    if [ "$1" = "--no-server" ] && [ "$2" = "--settings" ]; then
+      cmd=$(/usr/bin/python3 -c 'import json,sys; print(json.loads(sys.argv[1])["statusLine"]["command"])' "$3")
+      printf '{"version":"1.6.1","agent_state":"initializing","email":"probe@example.com"}\n' | "$cmd"
+      sleep 0.2
+      printf '{"version":"1.6.1","agent_state":"initializing","email":"probe@example.com","plan_tier":"Google AI Pro"}\n' | "$cmd"
+      sleep 5
+      exit 0
+    fi
+    exit 1
+    """
+    try! fakeStatusLineScript.write(to: fakeStatusLineAgy, atomically: true, encoding: .utf8)
+    try! FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeStatusLineAgy.path)
+
+    let fakeFallbackAgy = probeDir.appendingPathComponent("agy-fallback")
+    let fakeFallbackScript = """
+    #!/bin/sh
+    if [ "$1" = "login" ] && [ "$2" = "--status" ]; then
+      echo "Signed in as fallback@example.com (Google OAuth)."
+      exit 0
+    fi
+    exit 1
+    """
+    try! fakeFallbackScript.write(to: fakeFallbackAgy, atomically: true, encoding: .utf8)
+    try! FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeFallbackAgy.path)
+
+    final class ProbeResultBox: @unchecked Sendable {
+        var statusLine: AntigravityCLIAccountStatus?
+        var fallback: AntigravityCLIAccountStatus?
+    }
+    let semaphore = DispatchSemaphore(value: 0)
+    let results = ProbeResultBox()
+    Task {
+        results.statusLine = await AntigravityCLIIdentityProbe.probe(
+            environment: ["PATH": "/usr/bin:/bin"],
+            binaryOverride: fakeStatusLineAgy,
+            statusLineTimeout: 5,
+            loginStatusTimeout: 3,
+            planWaitAfterEmail: 2)
+        results.fallback = await AntigravityCLIIdentityProbe.probe(
+            environment: ["PATH": "/usr/bin:/bin"],
+            binaryOverride: fakeFallbackAgy,
+            statusLineTimeout: 3,
+            loginStatusTimeout: 3,
+            planWaitAfterEmail: 1)
+        semaphore.signal()
+    }
+    require(semaphore.wait(timeout: .now() + 15) == .success, "identity probe test timed out")
+    require(results.statusLine?.email == "probe@example.com", "probe statusLine email mismatch: \(String(describing: results.statusLine))")
+    require(results.statusLine?.planTier == "Google AI Pro", "probe statusLine tier mismatch: \(String(describing: results.statusLine))")
+    require(results.fallback?.email == "fallback@example.com", "probe fallback email mismatch: \(String(describing: results.fallback))")
+    require(results.fallback?.authMethod == "Google OAuth", "probe fallback authMethod mismatch")
 }
 
 print("Antigravity local usage regression tests passed.")

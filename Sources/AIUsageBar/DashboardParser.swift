@@ -842,9 +842,17 @@ enum DashboardParser {
 
     private static func isSameWindow(_ left: DashboardQuotaLane, _ right: DashboardQuotaLane) -> Bool {
         guard let leftMinutes = left.windowMinutes, let rightMinutes = right.windowMinutes,
-              abs(leftMinutes - rightMinutes) < 1,
-              let leftReset = left.resetsAt, let rightReset = right.resetsAt,
-              abs(leftReset.timeIntervalSince(rightReset)) < 60 else { return false }
+              abs(leftMinutes - rightMinutes) < 1 else { return false }
+        let resetsMatch: Bool
+        switch (left.resetsAt, right.resetsAt) {
+        case (nil, nil):
+            resetsMatch = true
+        case let (leftReset?, rightReset?):
+            resetsMatch = abs(leftReset.timeIntervalSince(rightReset)) < 60
+        default:
+            resetsMatch = false
+        }
+        guard resetsMatch else { return false }
         return abs(left.usedPercent - right.usedPercent) < 0.5
     }
 

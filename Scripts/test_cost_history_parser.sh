@@ -159,6 +159,14 @@ swiftc -module-cache-path "$MODULE_CACHE" \
   "$ROOT/Sources/AIUsageBar/AntigravityProtoReader.swift" \
   "$ROOT/Sources/AIUsageBar/AntigravityLocalUsage.swift" \
   "$ROOT/Sources/AIUsageBar/ProviderActivity.swift" \
+  "$ROOT/Sources/AIUsageBar/SystemProxyEnvironment.swift" \
+  "$ROOT/Sources/AIUsageBar/LaunchAtLoginController.swift" \
+  "$ROOT/Sources/AIUsageBar/Preferences.swift" \
+  "$ROOT/Sources/AIUsageBar/LegacyMigration.swift" \
+  "$ROOT/Sources/AIUsageBar/ProviderAuthentication.swift" \
+  "$ROOT/Sources/AIUsageBar/ProviderConfigStore.swift" \
+  "$ROOT/Sources/AIUsageBar/AntigravityCLIIdentity.swift" \
+  "$ROOT/Sources/AIUsageBar/CLIClient.swift" \
   "$TMP/main.swift" \
   -o "$TMP/antigravity-local-usage-regression"
 "$TMP/antigravity-local-usage-regression"

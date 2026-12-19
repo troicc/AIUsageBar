@@ -116,6 +116,8 @@ struct ProviderDetailPopoverView: View {
                             .font(.system(size: 9, weight: .bold))
                             .tracking(0.6)
                             .foregroundColor(tint)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                             .help(L("Subscription plan: %@", plan))
                     }
                     if let health = dashboard.serviceStatus?.health, health != .unknown {

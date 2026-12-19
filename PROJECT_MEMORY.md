@@ -2,6 +2,29 @@
 
 > ⚠️ **记忆漂移提醒：本文件只是 2026-08-01 的人工快照，不是事实源。** 分支、HEAD、工作树、上游能力、依赖版本、CI 和发布状态都可能在下一次对话前改变。每次开始分析、修改、发布或接手任务时，必须先读取本文件，再用 `git status --short --branch`、`git log -5 --oneline --decorate`、`git branch -vv` 和当前代码/测试重新验证。发生冲突时，以工作树、代码、测试、CI 和 Git 历史为准，并在同一轮改动中同步修正本文件；不得仅凭模型记忆或本文件里的旧结论继续操作。
 
+## 2026-12-19 Antigravity 显示账号、订阅档次与修复闲置窗口重复行（已安装 build 202612192041，已提交到 main 并推送）
+
+- 现象（用户反馈）：Antigravity（`agy`）只显示额度，无法显示账号、订阅档次和日期等。
+- 根因：
+  1. 引擎对 `agy 1.2.2+` 走 `agy -p /usage --output-format json`（`agy 1.6.1` 的 `agy usage --json` 结构相同），该输出只包含额度分组和窗口，不含邮箱和套餐档次；`CLIClient` 此前只对 Claude 做了本地 CLI 身份补充（`claude auth status --json`），没有对 Antigravity 做同类补充。
+  2. `ProviderSnapshot.planDisplayName` 只允许 `["claude", "codex"]` 读取 `usage.identity.loginMethod`，即使引擎或 CLI 提供 Antigravity 套餐名也会被丢弃。
+  3. `agy 1.6.1` 对未开启的闲置窗口（如 100% 剩余的 `Claude/GPT 5-hour`）省略了 `reset_time`；`DashboardParser.isSameWindow` 要求两侧 `resetsAt` 均非空，导致 `secondary` 与 `extraRateWindows` 中的 `Claude/GPT 5-hour` 未能去重，详情面板多出一行通用的“5 小时”。
+  4. `ProviderCatalog.statusURL` 未登记 `antigravity`，引擎省略 `status.url` 时详情头部不显示状态页按钮。
+  5. 关于**订阅日期**：经核实 `agy usage --json`、`agy login --status`、`agy -p /credits --output-format json`、`agy` 的 `statusLine` JSON 以及 Google Cloud Code Assist（`GetUserStatus`/`loadCodeAssist`）均不返回 Google One 订阅的续费/到期/起始日期（计费日期归 Google One / Google Payments 管理）；App 不编造日期，继续在详情「订阅日期」中提供按账号保存、每月自动顺延的手动设置入口。
+- 修改（纯 App 侧，无需重编引擎）：
+  - 新增 `Sources/AIUsageBar/AntigravityCLIIdentity.swift`：`AntigravityCLIIdentityProbe` 优先在 `0700` 临时空目录里通过 `openpty` 运行 `agy --no-server --settings <inline statusLine>`（屏蔽 `open`/`xdg-open`/`BROWSER`、设 `AGY_CLI_DISABLE_AUTO_UPDATE=true`，绝不读取凭据或改写用户的 `settings.json`），从官方 `statusLine` JSON 一次性读取 `email` 和 `plan_tier`（如 `Google AI Pro`），拿到后立即通过进程树清理退出；失败或缺少邮箱时自动回退到 `agy login --status`（解析 `Signed in as <email> (<method>).`）。
+  - `Models.swift`：新增 `AntigravityCLIAccountStatus`（与 `ClaudeCLIAccountStatus` 相同的 display-only 隔离设计，不改动 `snapshot.id` 和 `antigravityQuotaAccountKey`，保留既有 734 KB 额度历史、Token 账本和月费配置）；`ProviderSnapshot.accountDisplayName` 回退读取 `antigravityCLIAccountStatus?.email`；`planDisplayName` 支持 `antigravity` 并过滤认证方式字样（如 `Google OAuth`）；`ProviderCatalog.statusURL` 补上 Google Workspace Antigravity 状态页链接。
+  - `CLIClient.swift`：`fetchEnabled` 在单账号、本地来源且缺少邮箱或档次时并发调用 `antigravityIdentityStatus()`（完整结果缓存 30 分钟、部分 5 分钟、失败 2 分钟，不触发多账号/OAuth/Admin）。
+  - `DashboardParser.swift`：`isSameWindow` 支持两侧 `resetsAt` 均为 `nil` 的窗口匹配，消除闲置 `Claude/GPT 5-hour` 导致的重复通用行。
+  - `DashboardViews.swift`、`NativeMenuViews.swift`：头部套餐标签加 `.lineLimit(1)` 与 `.minimumScaleFactor(0.8)`；`Scripts/ui_gallery.swift` 同步对 `antigravityCLIAccountStatus` 做邮箱脱敏。
+  - 顺带修复 `Scripts/antigravity_local_usage_regression.swift` 中两处 `payload.last30DaysCostEstimate` 依赖真实系统时间导致满 31 天（12-19 相对固定样本 11-18）漂移的问题，改为显式传入 `now: fixedNow, calendar: utcCalendar`。
+- 验证：
+  - 新增 `antigravity_local_usage_regression.swift` 第 9 段（`statusLine`/`login --status` 解析、合并防串号、display-only 不改历史 key、OAuth/Admin/多账号/邮箱冲突隔离、套餐过滤、闲置窗口去重、伪 `agy` 脚本端到端 PTY + 回退测试）与 `CoreBehaviorTests` 用例；`test_ui_contract.py` 增加对应断言。
+  - 在干净 `env -i` 环境（模拟 launchd）下实测编译版 `AntigravityCLIIdentityProbe`：6.14s 读取到真实账号与 `Google AI Pro`（`agy 1.6.1`），退出后无残留进程与临时目录。
+  - 全套回归（`test_cost_history_parser.sh`、`test_provider_auth.sh`）、全部 contract（UI / release / Monterey patcher / smoke / 66-provider catalog）、`test_visual_model_attribution.sh`、Swift 5.6 双架构 macOS 12 typecheck、`git diff --check` 全部通过。
+  - `ui_gallery.swift` 使用真实实时数据渲染中文浅/深色截图并人工检查：详情头部显示 `Antigravity GOOGLE AI PRO` + 账号邮箱 + 状态页按钮、额度精准显示 4 行无重复、既有 4 周额度趋势与洞察完整保留、菜单栏列表与“所有服务商”卡片同步显示邮箱和套餐。
+  - `build_local_validation.sh`（0.10.0 / build 202612192041、Universal 2、macOS 12、65-provider offline smoke、实时 UI smoke `PASS | snapshots=3 overviewItems=13`）通过，已通过 `install_local.sh` 安装到 `/Applications/AIUsageBar.app` 并启动（旧版备份 `/private/tmp/aiusagebar-install-backup.tbNBde/AIUsageBar.app`；helper 与 Sparkle 仍来自模板）。
+
 ## 2026-12-11 Claude Code 2.1.345 改了重置行格式，5 小时和每周又没有重置时间（已安装 build 202612110947，含 CI 构建的新引擎；提交 b325541，2026-12-11 已快进合入 main 并推送）
 
 - 现象（用户反馈）：5 小时视图又不显示什么时候重置。额度历史里 12-10 20:12 起 5 小时读数全部没有 `resetsAt`（之前一段时有时无），12-11 08:58 起每周也没有。

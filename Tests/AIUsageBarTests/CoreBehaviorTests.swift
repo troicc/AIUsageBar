@@ -83,6 +83,27 @@ final class CoreBehaviorTests: XCTestCase {
         }
         let explicit = try CLIClient.decodeSnapshots("{\"provider\":\"codex\",\"plan\":\"Enterprise\",\"usage\":{\"loginMethod\":\"pro\"}}")[0]
         XCTAssertEqual(explicit.planDisplayName, "Enterprise")
+
+        let agyRaw = """
+        {"provider":"antigravity","source":"cli","usage":{
+          "primary":{"usedPercent":10,"windowMinutes":300,"resetsAt":"2026-12-19T16:49:10Z"},
+          "secondary":{"usedPercent":0,"windowMinutes":300},
+          "extraRateWindows":[
+            {"id":"antigravity-quota-summary-gemini-5h","title":"Gemini 5-hour","window":{"usedPercent":10,"windowMinutes":300,"resetsAt":"2026-12-19T16:49:10Z"}},
+            {"id":"antigravity-quota-summary-3p-5h","title":"Claude/GPT 5-hour","window":{"usedPercent":0,"windowMinutes":300}}
+          ]
+        }}
+        """
+        let agyOriginal = try CLIClient.decodeSnapshots(agyRaw)
+        let agyStatus = try XCTUnwrap(AntigravityCLIAccountStatus.fromStatusLineJSON(Data("""
+        {"email":"agy@example.com","plan_tier":"Google AI Pro","version":"1.6.1"}
+        """.utf8)))
+        let agyEnriched = AntigravityCLIAccountStatus.enrich(agyOriginal, status: agyStatus)[0]
+        XCTAssertEqual(agyEnriched.accountDisplayName, "agy@example.com")
+        XCTAssertEqual(agyEnriched.planDisplayName, "Google AI Pro")
+        XCTAssertEqual(agyEnriched.id, agyOriginal[0].id)
+        XCTAssertEqual(agyEnriched.antigravityQuotaAccountKey, agyOriginal[0].antigravityQuotaAccountKey)
+        XCTAssertEqual(DashboardParser.dashboard(snapshot: agyEnriched).quotas.count, 2)
     }
 
     func testCostHistoryKeepsKnownSubtotalAndLabelsPartialEstimates() {

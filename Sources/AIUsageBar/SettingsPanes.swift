@@ -45,7 +45,7 @@ private struct LiveMenuBarSettingsView: View {
     @ObservedObject var dashboardStore: DashboardStore
 
     var body: some View {
-        MenuBarSettingsView(store: store, snapshots: dashboardStore.snapshots)
+        MenuBarSettingsView(store: store, snapshots: dashboardStore.rankedSnapshots)
     }
 }
 
@@ -562,9 +562,11 @@ struct MenuBarSettingsView: View {
                     SettingsRowDivider(inset: 50)
                     SettingsToggleRow(
                         title: L("Show summary metrics"),
+                        subtitle: store.mergeIcons ? L("Shown in each provider's own menu, when icons are not merged") : nil,
                         symbol: "chart.bar.doc.horizontal.fill",
                         symbolColor: Color(nsColor: .systemPurple),
                         isOn: Binding(get: { store.showMenuMetrics }, set: { store.setShowMenuMetrics($0) }))
+                        .disabled(store.mergeIcons)
                     SettingsRowDivider(inset: 50)
                     SettingsToggleRow(
                         title: L("Show reset time and pace"),
@@ -641,8 +643,8 @@ struct SettingsMenuBarPreview: View {
         }
         let shown = Array(live.prefix(4))
         if merged {
-            let highest = shown.max(by: { $0.used < $1.used }) ?? shown[0]
-            return [Item(id: "merged", provider: shown.count == 1 ? highest.provider : "", used: highest.used)]
+            // The merged icon shows the account used most lately, which comes first.
+            return [Item(id: "merged", provider: shown.count == 1 ? shown[0].provider : "", used: shown[0].used)]
         }
         return shown
     }

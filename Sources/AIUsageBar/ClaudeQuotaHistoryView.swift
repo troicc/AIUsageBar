@@ -110,7 +110,8 @@ struct ClaudeQuotaHistoryView: View {
 
     private var facts: QuotaTrendFacts {
         cache.facts(for: QuotaTrendCache.Key(history: activeHistory, selected: selected,
-                                             insights: showsInsights, subscriptionDate: subscriptionDate),
+                                             insights: showsInsights, subscriptionDate: subscriptionDate,
+                                             meter: dashboard.quotaMeter),
                     now: now)
     }
 
@@ -209,7 +210,7 @@ struct ClaudeQuotaHistoryView: View {
             header(facts)
             if let lane = facts.lane, let series = series, let last = lane.samples.last {
                 QuotaTrendHero(title: lane.title, last: last, pace: facts.pace, isWeekly: facts.isWeekly, now: facts.now,
-                               showsRemaining: showsHeadline, brand: brand)
+                               showsRemaining: showsHeadline, ending: endingOffer(facts), brand: brand)
                 insightChart(series, facts: facts)
                 footer(lane, facts: facts)
             } else {
@@ -217,6 +218,13 @@ struct ClaudeQuotaHistoryView: View {
                     .font(.system(size: 11)).foregroundColor(.secondary)
             }
         }
+    }
+
+    /// The running offer, when it ends before the shown window resets.
+    private func endingOffer(_ facts: QuotaTrendFacts) -> QuotaPromotion? {
+        guard let offer = dashboard.quotaMeter.promotion(at: facts.now), let cycle = facts.pace?.cycle,
+              offer.interval.end < cycle.end else { return nil }
+        return offer
     }
 
     /// The 5-hour allowance, where the quota went, and any notice.
@@ -228,7 +236,7 @@ struct ClaudeQuotaHistoryView: View {
             if hasExtra {
                 VStack(alignment: .leading, spacing: 12) {
                     if let perWeek = facts.windowsPerWeek {
-                        QuotaAllowanceFigures(perWeek: perWeek, weeklyUsed: facts.weeklyUsed)
+                        QuotaAllowanceFigures(perWeek: perWeek, weeklyUsed: facts.weeklyUsed, allowance: dashboard.quotaAllowance)
                     }
                     if let official = official {
                         ClaudeProductBreakdownView(breakdown: official)
@@ -358,10 +366,11 @@ struct ClaudeQuotaHistoryView: View {
                     .equatable()
                 if showsInsights {
                     QuotaPaceOverlay(cycles: weeks, pace: range.end >= facts.now.addingTimeInterval(-60) ? facts.pace : nil,
-                                     quiet: facts.quiet, scale: scale, now: facts.now, brand: brand)
+                                     quiet: facts.quiet, previous: facts.drawnPrevious, scale: scale, now: facts.now, brand: brand)
                         .equatable()
                 }
-                QuotaHoverLayer(pointer: pointer, series: series, scale: scale, hidden: dragStartPan != nil)
+                QuotaHoverLayer(pointer: pointer, series: series, scale: scale, hidden: dragStartPan != nil,
+                                pace: showsInsights ? facts.pace : nil, now: facts.now, brand: brand)
             }
             .contentShape(Rectangle())
             .background(ChartPointerReader(
@@ -397,7 +406,7 @@ struct ClaudeQuotaHistoryView: View {
         return VStack(alignment: .leading, spacing: 6) {
             navigation(facts)
             plotArea(series, facts: facts, scale: scale, longGap: longGap, weeks: weeks)
-                .frame(height: 140)
+                .frame(height: 168)
             VStack(spacing: 5) {
                 QuotaRecordedStrip(spans: spans, scale: scale, brand: brand).laneLabel(L("Logged"))
                 if !cycles.isEmpty {
@@ -423,10 +432,15 @@ struct ClaudeQuotaHistoryView: View {
                 if facts.fiveHourLane != nil {
                     QuotaWindowBars(windows: windows, scale: scale, brand: brand).equatable().padding(.top, 8)
                 }
-                QuotaPaceKey(showsQuiet: facts.pace?.followsRhythm == true && range.end >= now, brand: brand).padding(.top, 6)
+                QuotaPaceKey(showsQuiet: !facts.quiet.isEmpty && range.end >= now,
+                             showsPrevious: facts.drawnPrevious.map { $0.samples.count > 1 } ?? false,
+                             outlook: range.end >= now ? facts.pace?.outlook : nil, brand: brand).padding(.top, 6)
             } else {
                 QuotaTimeAxis(scale: scale, now: now, daily: false)
                 QuotaTrendKey(showsGaps: spans.count > 1 || hasLeadIn, showsWeekly: hasCompanion, brand: brand).padding(.top, 6)
+                if let outlook = facts.pace?.outlook, range.end >= now, facts.pace?.isExhausted != true {
+                    QuotaPaceKey(outlook: outlook, isWeekly: false, brand: brand)
+                }
             }
         }
         .padding(.top, 2)
@@ -675,11 +689,74 @@ private struct QuotaHoverLayer: View {
     let scale: QuotaTrendScale
     /// Hidden while the chart is dragged.
     let hidden: Bool
+    var pace: QuotaPace? = nil
+    var now = Date()
+    var brand: Color = QuotaSourceStyle.claudeCode
 
     var body: some View {
         if !hidden, let location = pointer.location {
-            QuotaHoverReadout(series: series, scale: scale, pointer: location)
+            GeometryReader { geometry in
+                let date = scale.date(at: location.x, width: geometry.size.width)
+                if let pace = pace, let outlook = pace.outlook, !pace.isExhausted, location.x <= geometry.size.width - 26,
+                   date > now, date <= pace.cycle.end.addingTimeInterval(scale.range.duration / 80),
+                   let expected = outlook.point(at: min(date, pace.cycle.end))
+                {
+                    QuotaForecastReadout(expected: expected, scale: scale, size: geometry.size, brand: brand)
+                } else {
+                    QuotaHoverReadout(series: series, scale: scale, pointer: location)
+                }
+            }
         }
+    }
+}
+
+/// What the forecast expects at the pointer's time, ahead of now: the likely
+/// range as a bar on the guide, the middle of it, and the risk of having run out.
+private struct QuotaForecastReadout: View {
+    let expected: QuotaOutlook.Point
+    let scale: QuotaTrendScale
+    let size: CGSize
+    let brand: Color
+
+    var body: some View {
+        let x = scale.position(expected.date, width: size.width)
+        let top = QuotaTrendScale.plotY(expected.high, height: size.height)
+        let bottom = QuotaTrendScale.plotY(expected.low, height: size.height)
+        let middle = QuotaTrendScale.plotY(expected.median, height: size.height)
+        ZStack(alignment: .topLeading) {
+            Path { path in
+                path.move(to: CGPoint(x: x, y: 0))
+                path.addLine(to: CGPoint(x: x, y: size.height - 6))
+            }
+            .stroke(brand.opacity(0.35), lineWidth: 0.8)
+            Capsule().fill(brand.opacity(0.5)).frame(width: 3, height: max(3, bottom - top)).position(x: x, y: (top + bottom) / 2)
+            Circle().fill(brand).frame(width: 8, height: 8)
+                .overlay(Circle().stroke(Color(nsColor: .windowBackgroundColor), lineWidth: 1.5))
+                .position(x: x, y: middle)
+            callout.fixedSize()
+                .position(x: min(max(x - 66, 66), size.width - 92), y: middle > size.height / 2 ? 30 : size.height - 40)
+        }
+        .allowsHitTesting(false)
+    }
+
+    private var callout: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(L("About %@%% used", InsightFormat.percent(expected.median)))
+                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+            Text(L("Likely %@–%@%%", InsightFormat.percent(expected.low), InsightFormat.percent(expected.high)))
+                .font(.system(size: 9).monospacedDigit()).foregroundColor(.secondary)
+            if expected.spent >= 0.01 {
+                Text(L("%@%% chance it is used up", InsightFormat.percent(expected.spent * 100)))
+                    .font(.system(size: 9, weight: .medium).monospacedDigit()).foregroundColor(QuotaInsightStyle.usedUp)
+            }
+            Text(InsightFormat.moment(expected.date)).font(.system(size: 9).monospacedDigit()).foregroundColor(.secondary)
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 4)
+        .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
+            .fill(Color(nsColor: .windowBackgroundColor).opacity(0.95))
+            .shadow(color: .black.opacity(0.15), radius: 3, y: 1))
+        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(brand.opacity(0.3), lineWidth: 0.5))
     }
 }
 

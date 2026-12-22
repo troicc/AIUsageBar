@@ -72,6 +72,7 @@ swiftc \
 "$TMP/model-attribution-regression"
 
 swiftc -module-cache-path "$MODULE_CACHE" \
+  "$ROOT"/Sources/AIUsageBar/L10n*.swift \
   "$ROOT/Sources/AIUsageBar/CostHistoryPayload.swift" \
   "$ROOT/Sources/AIUsageBar/CurrencyDisplay.swift" \
   "$ROOT/Scripts/usage_value_regression.swift" \
@@ -93,6 +94,8 @@ swiftc -module-cache-path "$MODULE_CACHE" \
   "$ROOT"/Sources/AIUsageBar/L10n*.swift \
   "$ROOT/Sources/AIUsageBar/ClaudeQuotaHistory.swift" \
   "$ROOT/Sources/AIUsageBar/ClaudeQuotaInsights.swift" \
+  "$ROOT/Sources/AIUsageBar/QuotaForecast.swift" \
+  "$ROOT/Sources/AIUsageBar/QuotaAllowance.swift" \
   "$ROOT/Sources/AIUsageBar/ClaudeAccountUsage.swift" \
   "$ROOT/Sources/AIUsageBar/ClaudeCloudCredit.swift" \
   "$ROOT/Scripts/claude_quota_history_regression.swift" \
@@ -105,11 +108,26 @@ swiftc -module-cache-path "$MODULE_CACHE" \
   "$ROOT"/Sources/AIUsageBar/L10n*.swift \
   "$ROOT/Sources/AIUsageBar/ClaudeQuotaHistory.swift" \
   "$ROOT/Sources/AIUsageBar/ClaudeQuotaInsights.swift" \
+  "$ROOT/Sources/AIUsageBar/QuotaForecast.swift" \
+  "$ROOT/Sources/AIUsageBar/QuotaAllowance.swift" \
   "$ROOT/Sources/AIUsageBar/ClaudeQuotaTrendFacts.swift" \
   "$ROOT/Scripts/quota_trend_facts_regression.swift" \
   -parse-as-library \
   -o "$TMP/quota-trend-facts-regression"
 "$TMP/quota-trend-facts-regression"
+
+swiftc -module-cache-path "$MODULE_CACHE" \
+  "$ROOT/Sources/AIUsageBar/Models.swift" \
+  "$ROOT/Sources/AIUsageBar/JSONHelpers.swift" \
+  "$ROOT"/Sources/AIUsageBar/L10n*.swift \
+  "$ROOT/Sources/AIUsageBar/ClaudeQuotaHistory.swift" \
+  "$ROOT/Sources/AIUsageBar/ClaudeQuotaInsights.swift" \
+  "$ROOT/Sources/AIUsageBar/QuotaForecast.swift" \
+  "$ROOT/Sources/AIUsageBar/QuotaAllowance.swift" \
+  "$ROOT/Scripts/quota_forecast_regression.swift" \
+  -parse-as-library \
+  -o "$TMP/quota-forecast-regression"
+"$TMP/quota-forecast-regression"
 
 cp "$ROOT/Scripts/refresh_diagnostics_regression.swift" "$TMP/main.swift"
 swiftc -module-cache-path "$MODULE_CACHE" \
@@ -118,6 +136,8 @@ swiftc -module-cache-path "$MODULE_CACHE" \
   "$ROOT"/Sources/AIUsageBar/L10n*.swift \
   "$ROOT/Sources/AIUsageBar/ClaudeQuotaHistory.swift" \
   "$ROOT/Sources/AIUsageBar/ClaudeQuotaInsights.swift" \
+  "$ROOT/Sources/AIUsageBar/QuotaForecast.swift" \
+  "$ROOT/Sources/AIUsageBar/QuotaAllowance.swift" \
   "$ROOT/Sources/AIUsageBar/RefreshDiagnosticsLog.swift" \
   "$TMP/main.swift" \
   -o "$TMP/refresh-diagnostics-regression"
@@ -150,6 +170,8 @@ swiftc -module-cache-path "$MODULE_CACHE" \
   "$ROOT/Sources/AIUsageBar/ProviderFinance.swift" \
   "$ROOT/Sources/AIUsageBar/ClaudeQuotaHistory.swift" \
   "$ROOT/Sources/AIUsageBar/ClaudeQuotaInsights.swift" \
+  "$ROOT/Sources/AIUsageBar/QuotaForecast.swift" \
+  "$ROOT/Sources/AIUsageBar/QuotaAllowance.swift" \
   "$ROOT/Sources/AIUsageBar/ClaudeAccountUsage.swift" \
   "$ROOT/Sources/AIUsageBar/ClaudeCloudCredit.swift" \
   "$ROOT/Sources/AIUsageBar/SubscriptionTiming.swift" \

@@ -123,6 +123,8 @@ final class MenuController: NSObject, NSMenuDelegate {
         refreshTimer?.invalidate()
     }
 
+    private var menusUseChinese = L10n.usesChinese
+
     @objc private func systemDidWake() {
         guard Preferences.shared.refreshMode != .manual else { return }
         Task { @MainActor [weak self] in
@@ -135,6 +137,12 @@ final class MenuController: NSObject, NSMenuDelegate {
     }
 
     @objc private func preferencesChanged() {
+        if L10n.usesChinese != menusUseChinese {
+            // Titles made with the last reading, and the menus, follow the language at once.
+            menusUseChinese = L10n.usesChinese
+            store.rebuildCurrencyPresentation()
+            installApplicationMenu()
+        }
         rebuildStatusItems()
         renderStatusItems()
         scheduleNextRefresh()
@@ -705,7 +713,7 @@ final class MenuController: NSObject, NSMenuDelegate {
                 quotaLabel: headline?.title ?? snapshot.headlineQuotaLabel,
                 health: snapshot.serviceHealth,
                 hasError: snapshot.error != nil,
-                resetsAt: headline?.resetsAt,
+                resetsAt: Preferences.shared.showResetTime ? headline?.resetsAt : nil,
                 balanceText: balance)
         }
     }
@@ -715,16 +723,9 @@ final class MenuController: NSObject, NSMenuDelegate {
     private func providerSubtitle(_ snapshot: ProviderSnapshot, dashboard: ProviderDashboard) -> String {
         var parts: [String] = []
         if Preferences.shared.showAccountInMenu, let account = snapshot.accountDisplayName { parts.append(account) }
-        parts.append(dashboard.updatedText)
+        parts.append(dashboard.freshness())
         return parts.joined(separator: " · ")
     }
-
-    private static let timeFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.timeStyle = .short
-        formatter.dateStyle = .none
-        return formatter
-    }()
 
     private func menuSubtitle() -> String {
         if store.isRefreshing { return L("Refreshing provider usage…") }
@@ -733,7 +734,7 @@ final class MenuController: NSObject, NSMenuDelegate {
             return store.snapshots.isEmpty ? L("Refresh failed: %@", error) : L("Refresh failed — showing saved data")
         }
         if let date = store.lastSuccessfulRefresh {
-            return L("Updated %@ · %d enabled", Self.timeFormatter.string(from: date), store.snapshots.count)
+            return L("Updated %@ · %d enabled", DS.moment(date, withDate: false), store.snapshots.count)
         }
         return L("%d enabled providers", store.snapshots.count)
     }
@@ -812,7 +813,27 @@ final class MenuController: NSObject, NSMenuDelegate {
             keyEquivalent: "q")
         quit.target = NSApp
         applicationMenu.addItem(quit)
+        mainMenu.addItem(Self.editMenuItem())
         NSApp.mainMenu = mainMenu
+    }
+
+    /// An accessory app never shows its main menu, but AppKit still finds the
+    /// editing shortcuts through it: without these items ⌘V, ⌘C, ⌘A and the
+    /// like did nothing in the settings' text fields, and ⌘W closed no window.
+    private static func editMenuItem() -> NSMenuItem {
+        let edit = NSMenu(title: L("Edit"))
+        for (title, action, key) in [
+            ("Undo", Selector(("undo:")), "z"), ("Redo", Selector(("redo:")), "Z"),
+            ("Cut", #selector(NSText.cut(_:)), "x"), ("Copy", #selector(NSText.copy(_:)), "c"),
+            ("Paste", #selector(NSText.paste(_:)), "v"), ("Select All", #selector(NSText.selectAll(_:)), "a"),
+            ("Close", #selector(NSWindow.performClose(_:)), "w"),
+        ] {
+            // No target: the first responder takes them.
+            edit.addItem(NSMenuItem(title: L(title), action: action, keyEquivalent: key))
+        }
+        let item = NSMenuItem(title: L("Edit"), action: nil, keyEquivalent: "")
+        item.submenu = edit
+        return item
     }
 
     @objc private func setUpProvidersMenuItem() {
@@ -828,7 +849,8 @@ final class MenuController: NSObject, NSMenuDelegate {
     @objc private func openSettingsMenuItem() {
         detailPopover.close()
         details.close()
-        settings.show(selectedProviderID: store.selectedSnapshot?.provider ?? lastMenuProviderID)
+        // An open window stays on its page; a new one starts at the account last viewed.
+        settings.show(selectedProviderID: settings.isOpen ? nil : store.selectedSnapshot?.provider ?? lastMenuProviderID)
     }
 
     @objc private func openProviderSettingsMenuItem(_ sender: NSMenuItem) {

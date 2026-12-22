@@ -65,6 +65,8 @@ final class DashboardStore: ObservableObject {
     /// read with Claude Code's own sign-in.
     private let claudeAccountClient = ClaudeAccountUsageClient()
     private var claudeAccountUsage: ClaudeAccountUsage?
+    /// Whose usage that is.
+    private var claudeUsageAccount: String?
     private let claudeCreditHistoryStore = ClaudeCreditHistoryStore()
     private let spendHistoryStore = LocalSpendHistoryStore()
     /// Why provider data was missing, kept locally for later diagnosis.
@@ -118,14 +120,21 @@ final class DashboardStore: ObservableObject {
         // engine runs; incremental scans take a few milliseconds.
         async let activity = claudeActivity.activeMinutes()
         do {
-            let loaded = try await client.fetchEnabled(status: true)
-            diagnosticsLog.record(snapshots: loaded)
+            let fetched = try await client.fetchEnabled(status: true)
+            diagnosticsLog.record(snapshots: fetched)
+            let loaded = ProviderSnapshot.keepingIdentity(of: snapshots, in: fetched)
             claudeActiveMinutes = await activity
             // Only one Claude account can be matched to Claude Code's sign-in.
             // Background refreshes reuse the last official usage and never
             // request it; see loadClaudeAccountUsageIfNeeded().
             if loaded.filter({ $0.provider == "claude" }).count != 1 {
                 claudeAccountUsage = nil
+            }
+            // Nor may one account's official usage show, or be recorded, under the next.
+            let claudeAccount = loaded.first { $0.provider == "claude" && $0.error == nil }?.claudeQuotaAccountKey
+            if let account = claudeAccount, account != claudeUsageAccount {
+                if claudeUsageAccount != nil { claudeAccountUsage = nil }
+                claudeUsageAccount = account
             }
             let previousByID = Dictionary(snapshots.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             let resetIDs = Set(loaded.compactMap { next -> String? in
@@ -234,8 +243,9 @@ final class DashboardStore: ObservableObject {
         let account = claude.first?.claudeQuotaAccountKey
         Task { [weak self] in
             guard let self = self else { return }
-            let usage = await self.claudeAccountClient.usage()
-            guard self.snapshots.filter({ $0.provider == "claude" }).count == 1 else { return }
+            let usage = await self.claudeAccountClient.usage(account: account)
+            let current = self.snapshots.filter { $0.provider == "claude" }
+            guard current.count == 1, current[0].id == snapshotID, current[0].claudeQuotaAccountKey == account else { return }
             self.claudeAccountUsage = usage
             self.dashboards[snapshotID]?.claudeProductBreakdown = usage?.breakdown
             self.dashboards[snapshotID]?.claudeIncludedCredit = usage?.includedCredit
@@ -351,7 +361,7 @@ final class DashboardStore: ObservableObject {
                 supplement: supplement,
                 quota: existing.quota,
                 spend: spendHistoryStore.record(snapshot: snapshot, supplementalJSON: supplement),
-                tokens: tokenHistoryStore.record(snapshot: snapshot, supplementalJSON: supplement))
+                tokens: tokenHistoryStore.record(snapshot: snapshot, supplementalJSON: Self.attributable(supplement, to: snapshot)))
             localHistoryBySnapshot[snapshot.id] = updated
             return updated
         }
@@ -359,9 +369,14 @@ final class DashboardStore: ObservableObject {
             supplement: supplement,
             quota: quotaTrendStore.record(snapshot: snapshot),
             spend: spendHistoryStore.record(snapshot: snapshot, supplementalJSON: supplement),
-            tokens: tokenHistoryStore.record(snapshot: snapshot, supplementalJSON: supplement))
+            tokens: tokenHistoryStore.record(snapshot: snapshot, supplementalJSON: Self.attributable(supplement, to: snapshot)))
         localHistoryBySnapshot[snapshot.id] = outputs
         return outputs
+    }
+
+    /// A failed reading may not name its account; local costs are not filed under a guess.
+    private static func attributable(_ supplement: String?, to snapshot: ProviderSnapshot) -> String? {
+        snapshot.error != nil && snapshot.accountDisplayName == nil ? nil : supplement
     }
 
     /// How much the account was used lately: from its quota history where it
@@ -384,6 +399,7 @@ final class DashboardStore: ObservableObject {
         dashboard.claudeQuotaHistory = claudeQuotaHistoryStore.record(snapshot: snapshot)
             // The activity log only covers about a day; older rises stay unattributed.
             .map { $0.attributed(activeMinutes: claudeActiveMinutes, since: Date().addingTimeInterval(-86_400)) }
+        dashboard.quotaAllowance = allowance(of: dashboard, snapshot: snapshot)
         dashboard.claudeProductBreakdown = claudeAccountUsage?.breakdown
         dashboard.claudeIncludedCredit = claudeAccountUsage?.includedCredit
         dashboard.claudeCreditHistory = snapshot.claudeQuotaAccountKey.flatMap(claudeCreditHistoryStore.history(account:))
@@ -391,6 +407,28 @@ final class DashboardStore: ObservableObject {
         dashboard.claudeQuotaHistoryNotice = snapshot.claudeQuotaAccountKey == nil
             ? L("Account identity unavailable. History starts after this account can be identified.")
             : claudeQuotaHistoryStore.persistenceError
+    }
+
+    private struct AllowanceKey: Equatable {
+        let account: String?
+        let costs: [DailyModelCost]
+        let promotion: QuotaPromotion?
+    }
+    private var measuredAllowance: (key: AllowanceKey, value: QuotaAllowance?)?
+
+    /// Worked out again when the local costs change, not when only a reading is
+    /// new: a refresh brings the quota at once and the costs a scan later, and
+    /// in between the newest use would look as if it had no cost.
+    private func allowance(of dashboard: ProviderDashboard, snapshot: ProviderSnapshot) -> QuotaAllowance? {
+        guard let fiveHour = dashboard.claudeQuotaHistory.first(where: { $0.id == "five-hour" }) else { return nil }
+        let now = Date(), meter = dashboard.quotaMeter
+        let key = AllowanceKey(account: snapshot.claudeQuotaAccountKey, costs: tokenHistoryStore.dailyModelCosts(for: snapshot),
+                               promotion: meter.promotion(at: now))
+        if let kept = measuredAllowance, kept.key == key, kept.value != nil { return kept.value }
+        let value = QuotaAllowance.make(costs: key.costs, fiveHour: fiveHour,
+                                        weekly: dashboard.claudeQuotaHistory.first { $0.id == "weekly" }, meter: meter, now: now)
+        measuredAllowance = (key, value)
+        return value
     }
 
     func rebuildCurrencyPresentation() {
@@ -404,6 +442,7 @@ final class DashboardStore: ObservableObject {
             }
             rebuilt[snapshot.id]?.claudeQuotaHistory = dashboards[snapshot.id]?.claudeQuotaHistory ?? []
             rebuilt[snapshot.id]?.quotaTrendPools = dashboards[snapshot.id]?.quotaTrendPools ?? []
+            rebuilt[snapshot.id]?.quotaAllowance = dashboards[snapshot.id]?.quotaAllowance
             rebuilt[snapshot.id]?.claudeQuotaHistoryNotice = dashboards[snapshot.id]?.claudeQuotaHistoryNotice
             rebuilt[snapshot.id]?.claudeProductBreakdown = dashboards[snapshot.id]?.claudeProductBreakdown
             rebuilt[snapshot.id]?.claudeIncludedCredit = dashboards[snapshot.id]?.claudeIncludedCredit

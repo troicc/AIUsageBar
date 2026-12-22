@@ -9,6 +9,10 @@ final class LocalSpendHistoryStore {
         let total: Double
         let paid: Double?
         let granted: Double?
+
+        func sameBalance(as other: Sample) -> Bool {
+            total == other.total && paid == other.paid && granted == other.granted
+        }
     }
 
     private struct Ledger: Codable {
@@ -144,7 +148,7 @@ final class LocalSpendHistoryStore {
 
         let cutoff = now.addingTimeInterval(-retentionInterval)
         let sampleCountBefore = ledger.samples.count
-        ledger.samples.removeAll { $0.timestamp < cutoff }
+        ledger.samples = Self.compacted(ledger.samples, cutoff: cutoff)
         let sample = Sample(
             timestamp: now,
             total: observation.total,
@@ -181,8 +185,30 @@ final class LocalSpendHistoryStore {
             // still returned to the UI separately from the persisted ledger.
             return false
         }
-        samples.append(sample)
+        if samples.count > 1, last.sameBalance(as: sample), samples[samples.count - 2].sameBalance(as: sample) {
+            samples[samples.count - 1] = sample
+        } else {
+            samples.append(sample)
+        }
         return true
+    }
+
+    /// Only a balance change makes an interval count, so a flat run needs just
+    /// its first and last sample. A run crossing the cutoff starts at the cutoff.
+    private static func compacted(_ samples: [Sample], cutoff: Date) -> [Sample] {
+        var result: [Sample] = []
+        for sample in samples.sorted(by: { $0.timestamp < $1.timestamp }) {
+            if let last = result.last, last.timestamp < cutoff {
+                result.removeLast()
+                if sample.timestamp >= cutoff, last.sameBalance(as: sample) {
+                    result.append(Sample(timestamp: cutoff, total: last.total, paid: last.paid, granted: last.granted))
+                }
+            }
+            if result.count > 1, result[result.count - 1].sameBalance(as: sample),
+               result[result.count - 2].sameBalance(as: sample) { result.removeLast() }
+            result.append(sample)
+        }
+        return result.filter { $0.timestamp >= cutoff }
     }
 
     private func encodedPayload(

@@ -17,11 +17,8 @@ extension RateWindow {
         guard let resetsAt = resetsAt else { return nil }
         let interval = resetsAt.timeIntervalSinceNow
         if interval <= 0 { return L("Reset pending") }
-        let formatter = DateComponentsFormatter()
-        formatter.unitsStyle = .abbreviated
-        formatter.allowedUnits = interval >= 86400 ? [.day, .hour] : [.hour, .minute]
-        formatter.maximumUnitCount = 2
-        return formatter.string(from: interval).map { L("Resets in %@", $0) }
+        return L10n.duration(interval, units: interval >= 86400 ? [.day, .hour] : [.hour, .minute])
+            .map { L("Resets in %@", $0) }
     }
 }
 

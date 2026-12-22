@@ -40,7 +40,7 @@ enum UIGallery {
             .appendingPathComponent("ui-gallery-quota-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: historyCopy, withIntermediateDirectories: true)
         if let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
-            for file in ["claude-quota-history-v1.json", "antigravity-quota-history-v1.json"] {
+            for file in ["claude-quota-history-v1.json", "antigravity-quota-history-v1.json", "token-history-v1.json"] {
                 try? FileManager.default.copyItem(
                     at: support.appendingPathComponent("AIUsageBar/\(file)"),
                     to: historyCopy.appendingPathComponent(file))
@@ -48,6 +48,7 @@ enum UIGallery {
         }
         let quotaHistory = ClaudeQuotaHistoryStore(storageDirectory: historyCopy)
         let antigravityQuotaHistory = AntigravityQuotaHistoryStore(storageDirectory: historyCopy)
+        let tokenHistory = LocalTokenHistoryStore(storageDirectory: historyCopy)
         let activeMinutes = await ClaudeCodeActivityLog().activeMinutes()
         // History is keyed by the real identity, so it is looked up before anonymizing.
         let displayed = demo ? fetched.map(anonymized) : fetched
@@ -70,6 +71,11 @@ enum UIGallery {
                 }
                 dashboard.claudeQuotaHistory = quotaHistory.record(snapshot: original)
                     .map { $0.attributed(activeMinutes: activeMinutes, since: Date().addingTimeInterval(-86_400)) }
+                if let fiveHour = dashboard.claudeQuotaHistory.first(where: { $0.id == "five-hour" }) {
+                    dashboard.quotaAllowance = QuotaAllowance.make(
+                        costs: tokenHistory.dailyModelCosts(for: original), fiveHour: fiveHour,
+                        weekly: dashboard.claudeQuotaHistory.first { $0.id == "weekly" }, meter: dashboard.quotaMeter)
+                }
                 for series in dashboard.claudeQuotaHistory {
                     print(String(format: "%@: %d samples, Claude Code %.1f pts, other %.1f pts",
                                  series.id, series.samples.count, series.claudeCodePoints, series.otherDevicePoints))
@@ -311,7 +317,7 @@ private struct ProviderMenuMock: View {
             (L("Authentication & Accounts…"), nil), ("-", nil), (L("Refresh Now"), "⌘R"), (L("Settings…"), "⌘,"),
         ]) {
             NativeMenuHeaderView(title: snapshot.displayName,
-                                 subtitle: [snapshot.accountDisplayName, dashboard.updatedText].compactMap { $0 }.joined(separator: " · "),
+                                 subtitle: [snapshot.accountDisplayName, dashboard.freshness()].compactMap { $0 }.joined(separator: " · "),
                                  providerID: snapshot.provider,
                                  health: snapshot.serviceHealth.isIncident ? nil : snapshot.serviceHealth, refreshing: false,
                                  planLabel: dashboard.planLabel ?? snapshot.planDisplayName)

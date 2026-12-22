@@ -17,6 +17,8 @@ struct ProviderSnapshot: Decodable, Hashable, Identifiable {
     /// Antigravity: the quota pool used most lately (from local quota
     /// history), which represents the account in compact UI.
     var preferredQuotaPoolID: String? = nil
+    /// The account's ID from its last good reading; see `keepingIdentity(of:in:)`.
+    private(set) var knownID: String? = nil
 
     init(
         provider: String,
@@ -61,6 +63,7 @@ struct ProviderSnapshot: Decodable, Hashable, Identifiable {
     }
 
     var id: String {
+        if let knownID = knownID { return knownID }
         let providerComponent = provider.lowercased()
         let accountComponent = accountName?.lowercased() ?? "default"
         if let organization = accountOrganizationName {
@@ -211,15 +214,33 @@ struct ProviderSnapshot: Decodable, Hashable, Identifiable {
 
     var isFailed: Bool { error != nil }
 
+    /// The windows a reset is looked for in, each with a name that stays the same between readings.
+    private var resetWindows: [(slot: String, window: RateWindow)] {
+        let pools = antigravityQuotaWindows
+        if !pools.isEmpty { return pools.map { ("\($0.poolID)::\($0.windowID)", $0.window) } }
+        return [("primary", usage?.primary), ("secondary", usage?.secondary), ("tertiary", usage?.tertiary)]
+            .compactMap { slot, window in window.map { (slot, $0) } }
+    }
+
+    /// Which of the engine's windows the headline shows now.
+    var headlineSlot: String? {
+        guard let headline = headlineQuotaWindow else { return nil }
+        return resetWindows.first { $0.window == headline }?.slot
+    }
+
     /// True when a quota window started over between two observations of
     /// the same account: its reset time moved to a new window, or usage fell
     /// sharply (a reset card keeps the reset time), and the used share dropped.
     static func quotaDidReset(from old: ProviderSnapshot, to new: ProviderSnapshot) -> Bool {
         guard old.id == new.id, new.error == nil else { return false }
-        let oldWindows = [old.usage?.primary, old.usage?.secondary, old.usage?.tertiary].compactMap { $0 }
-        let newWindows = [new.usage?.primary, new.usage?.secondary, new.usage?.tertiary].compactMap { $0 }
-        for next in newWindows {
-            guard let previous = oldWindows.first(where: { $0.windowMinutes == next.windowMinutes }),
+        let oldWindows = old.resetWindows, newWindows = new.resetWindows
+        for (slot, next) in newWindows {
+            // Providers can have several windows of one length (Antigravity's
+            // pools, Gemini's models), so a window is compared with the one in
+            // its own place; one that moved, only where its length is unmistakable.
+            let alike = oldWindows.filter { $0.window.windowMinutes == next.windowMinutes }
+            let onlyOne = alike.count == 1 && newWindows.filter { $0.window.windowMinutes == next.windowMinutes }.count == 1
+            guard let previous = (alike.first { $0.slot == slot } ?? (onlyOne ? alike[0] : nil))?.window,
                   let before = previous.usedPercent, let after = next.usedPercent,
                   before - after >= 5
             else { continue }
@@ -1096,4 +1117,28 @@ enum AntigravityQuotaNaming {
         let lower = id.lowercased()
         return lower.hasSuffix("-5h") || lower.hasSuffix("-five-hour") ? "Gemini Argon 5-hour" : "Gemini Argon weekly"
     }
+}
+
+extension ProviderSnapshot {
+    /// A failed reading names no account, which would make it another
+    /// account's: an open panel lost its provider, its menu-bar icon was made
+    /// anew, and no alert was sent, for want of a state to compare with. Where
+    /// a provider has one account before and after, it keeps that one's ID.
+    static func keepingIdentity(of previous: [ProviderSnapshot], in loaded: [ProviderSnapshot]) -> [ProviderSnapshot] {
+        loaded.map { snapshot in
+            let before = previous.filter { $0.provider == snapshot.provider }
+            guard snapshot.error != nil, snapshot.accountName == nil, before.count == 1,
+                  loaded.filter({ $0.provider == snapshot.provider }).count == 1, before[0].id != snapshot.id
+            else { return snapshot }
+            var kept = snapshot
+            kept.knownID = before[0].id
+            return kept
+        }
+    }
+}
+
+/// API-equivalent cost of one calendar day's local use, by model name.
+struct DailyModelCost: Hashable {
+    let day: Date
+    let costs: [String: Double]
 }

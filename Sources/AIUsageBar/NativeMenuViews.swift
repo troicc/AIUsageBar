@@ -458,6 +458,33 @@ final class MenuActionRowView: NSView {
 
     override func mouseUp(with event: NSEvent) {
         menuClickLog.notice("provider row mouseUp; app active=\(NSApp.isActive, privacy: .public)")
+        // The release comes here wherever it happens. Outside the row it is a
+        // press that was slid away, onto another row or off the menu to cancel.
+        guard bounds.contains(convert(event.locationInWindow, from: nil)) else {
+            releaseElsewhere(event)
+            return
+        }
+        activate()
+    }
+
+    /// A slide onto another provider's row opens that one, as in a native menu;
+    /// anywhere else in the menu keeps it open, and off the menu closes it.
+    private func releaseElsewhere(_ event: NSEvent) {
+        guard let window = window, let menu = enclosingMenuItem?.menu else { return }
+        let rows = menu.items.compactMap { $0.view as? MenuActionRowView }
+        if let row = rows.first(where: { $0.window === window && $0.bounds.contains($0.convert(event.locationInWindow, from: nil)) }) {
+            row.activate()
+        } else if !(window.contentView?.bounds.contains(event.locationInWindow) ?? false) {
+            menu.cancelTracking()
+        }
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        activate()
+        return true
+    }
+
+    private func activate() {
         guard let item = enclosingMenuItem, let menu = item.menu else { return }
         let index = menu.index(of: item)
         menu.cancelTracking()

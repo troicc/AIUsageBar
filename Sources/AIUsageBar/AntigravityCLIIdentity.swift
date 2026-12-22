@@ -296,11 +296,11 @@ enum AntigravityCLIIdentityProbe {
         while process.isRunning && Date() < deadline {
             Thread.sleep(forTimeInterval: 0.05)
         }
+        // Children can outlive the main process: one that ignored the request goes too.
+        for pid in Set(descendants + ProcessTree.descendants(of: root)) where pid > 0 {
+            _ = kill(pid, SIGKILL)
+        }
         if process.isRunning {
-            let remaining = Set(descendants + ProcessTree.descendants(of: root))
-            for pid in remaining where pid > 0 {
-                _ = kill(pid, SIGKILL)
-            }
             _ = kill(root, SIGKILL)
             let killDeadline = Date().addingTimeInterval(1.0)
             while process.isRunning && Date() < killDeadline {

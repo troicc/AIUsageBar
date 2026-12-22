@@ -49,7 +49,8 @@ struct SubscriptionTimingCard: View {
                 DSSectionHeader(title: L(timing?.kind.title ?? "Subscription date")) {
                     if timing.map({ $0.isManual || $0.isEstimated }) ?? true {
                         Button(timing == nil ? L("Set date") : L("Edit")) {
-                            draftDate = timing?.date ?? Date()
+                            // The day as entered: saving must not turn the 31st into a shorter month's last day.
+                            draftDate = timing.map { $0.isManual ? $0.anchor ?? $0.date : $0.date } ?? Date()
                             draftKind = timing?.kind ?? .expires
                             editing = true
                         }.buttonStyle(BorderlessButtonStyle()).font(.system(size: 11))

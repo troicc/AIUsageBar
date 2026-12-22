@@ -67,6 +67,18 @@ enum L10n {
     /// Locale for formatting dates to match the app's language.
     static var locale: Locale { usesChinese ? Locale(identifier: "zh_Hans_CN") : .current }
 
+    /// "3h 14m" / "3小时14分钟", in the app's language rather than the system's.
+    static func duration(_ interval: TimeInterval, units: NSCalendar.Unit, maximumUnitCount: Int = 2) -> String? {
+        var calendar = Calendar.current
+        calendar.locale = locale
+        let formatter = DateComponentsFormatter()
+        formatter.calendar = calendar
+        formatter.unitsStyle = .abbreviated
+        formatter.allowedUnits = units
+        formatter.maximumUnitCount = maximumUnitCount
+        return formatter.string(from: interval)
+    }
+
     static func translate(_ english: String) -> String {
         guard usesChinese else { return english }
         return simplifiedChinese[english] ?? english

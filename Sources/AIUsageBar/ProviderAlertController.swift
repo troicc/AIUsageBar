@@ -50,7 +50,11 @@ final class ProviderAlertController: NSObject, UNUserNotificationCenterDelegate 
             current[snapshot.id] = AlertState(
                 health: snapshot.serviceHealth,
                 hasError: snapshot.error != nil,
-                quotaUsage: Self.quotaUsage(snapshot: snapshot, dashboard: dashboards[snapshot.id]))
+                // A failed reading says nothing about the quota: the last known
+                // use stays the one the next good reading is compared with.
+                quotaUsage: snapshot.error != nil
+                    ? previousStates?[snapshot.id]?.quotaUsage ?? [:]
+                    : Self.quotaUsage(snapshot: snapshot, dashboard: dashboards[snapshot.id]))
         }
 
         // The first successful refresh establishes a baseline. It must not flood

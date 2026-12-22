@@ -45,7 +45,7 @@ struct QuotaTrendFactsRegression {
         let day = QuotaTrendFacts(history: history, selected: "five-hour", insights: true, subscriptionDate: nil, now: now)
         let windowEnd = history[0].cycles().last!.interval.end
         precondition(day.currentRange.end == min(windowEnd, now.addingTimeInterval(5 * 3600)) && day.currentRange.duration == 86_400)
-        precondition(day.pace == history[0].pace(now: now, lookback: 3600), "5-hour pace")
+        precondition(day.pace == ClaudeQuotaInsights.fiveHourPace(history[0], cycles: history[0].cycles(), now: now), "5-hour pace")
         precondition(day.windowsPerWeek == ClaudeQuotaInsights.scaleTrend(fiveHour: history[0], weekly: history[1]).current
                      && day.allowance == nil)
         precondition(day.weeklyUsed == history[1].pace(now: now, lookback: 86_400)?.usedPercent)

@@ -137,6 +137,11 @@ final class SettingsStore: ObservableObject {
     }
 
     func requestSelection(_ providerID: String) {
+        // A key typed for one provider must not be saved, or sent, to another.
+        if providerID != selectedProviderID {
+            clearCredentialFields()
+            configuredAccounts = []
+        }
         requestedProviderID = providerID
         selectedProviderID = providerID
         tab = .providers
@@ -212,9 +217,21 @@ final class SettingsStore: ObservableObject {
         status = L("Credential fields cleared.")
     }
 
+    /// A key saved under a label in use replaces that account's key. The label
+    /// filled in for a new one is therefore the next free one; one typed by
+    /// hand stays, to renew a key on purpose.
+    private func suggestCredentialLabel() {
+        guard credentialLabel == Self.defaultCredentialLabel else { return }
+        let taken = Set(configuredAccounts.map { $0.label.lowercased() })
+        guard taken.contains(Self.defaultCredentialLabel.lowercased()) else { return }
+        credentialLabel = (2...99).lazy.map { L("Account %d", $0) }.first { !taken.contains($0.lowercased()) } ?? credentialLabel
+    }
+
+    private static let defaultCredentialLabel = "Default"
+
     private func clearCredentialFields() {
         apiKey = ""
-        credentialLabel = "Default"
+        credentialLabel = Self.defaultCredentialLabel
         enterpriseHost = ""
         workspaceID = ""
         region = ""
@@ -360,6 +377,7 @@ final class SettingsStore: ObservableObject {
         }
         do {
             configuredAccounts = try await client.configuredAccounts(provider: provider.id)
+            suggestCredentialLabel()
         } catch {
             configuredAccounts = []
             status = L("Could not read configured accounts: %@", error.localizedDescription)

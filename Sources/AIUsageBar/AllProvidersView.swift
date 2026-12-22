@@ -202,7 +202,7 @@ struct AllProviderCard: View {
                             .help(status.displayText)
                     }
                 }
-                Text([dashboard.accountLabel.flatMap { $0 == "Default" ? nil : $0 }, dashboard.updatedText]
+                Text([dashboard.accountLabel.flatMap { $0 == "Default" ? nil : $0 }, dashboard.freshness()]
                         .compactMap { $0 }.joined(separator: " · "))
                     .font(.system(size: 11)).foregroundColor(.secondary).lineLimit(1)
             }

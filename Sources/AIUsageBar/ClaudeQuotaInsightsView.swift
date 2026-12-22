@@ -29,35 +29,151 @@ enum InsightFormat {
     static func count(_ value: Double) -> String { String(format: value >= 10 ? "%.0f" : "%.1f", value) }
 
     static func percent(_ value: Double) -> String { String(format: "%.0f", value) }
+
+    /// "2", "1.8".
+    static func multiple(_ value: Double) -> String {
+        abs(value - value.rounded()) < 0.05 ? String(format: "%.0f", value) : String(format: "%.1f", value)
+    }
+
+    /// An API-equivalent amount in the display currency, without cents once it is large.
+    @MainActor static func money(_ usd: Double) -> String {
+        let text = CurrencySettingsStore.shared.display.format(usd)
+        return usd >= 10 ? text.components(separatedBy: ".")[0] : text
+    }
 }
 
 // MARK: - Trend overlays
 
-/// Even-pace guides through each weekly window, its used-up stretches and the
-/// projected run-out, drawn in the trend plot's coordinates.
+/// Even-pace guides through each weekly window, its used-up stretches, the
+/// week before, and what may come: the range of likely courses, the middle
+/// one, and how likely the quota is to be gone by then. Drawn in the trend plot's coordinates.
 struct QuotaPaceOverlay: View, Equatable {
     let cycles: [ClaudeQuotaSeries.Cycle]
     let pace: QuotaPace?
     /// `pace.quietRuns(now:)`, worked out once rather than on every frame of a drag.
     let quiet: [DateInterval]
+    /// The week before, moved onto this one.
+    var previous: ClaudeQuotaSeries? = nil
     let scale: QuotaTrendScale
     let now: Date
     var brand: Color = QuotaInsightStyle.brand
 
+    private enum Mark: Hashable { case moon, landing, runOut }
+
     var body: some View {
-        // The moon is a symbol, laid out once: drawn as text it would be typeset on every frame of a drag.
+        // Symbols are laid out once: drawn as text they would be typeset on every frame of a drag.
         Canvas(renderer: { context, size in
             if let pace = pace { drawQuiet(pace, in: &context, size: size) }
+            if let previous = previous { drawPrevious(previous, in: &context, size: size) }
             for cycle in cycles {
                 drawUsedUp(cycle, in: &context, size: size)
                 drawGuide(cycle, in: &context, size: size)
             }
-            if let pace = pace { drawProjection(pace, in: &context, size: size) }
+            if let pace = pace {
+                if let outlook = pace.outlook, !pace.isExhausted {
+                    drawOutlook(outlook, pace: pace, in: &context, size: size)
+                } else {
+                    drawProjection(pace, in: &context, size: size)
+                }
+            }
         }, symbols: {
-            Image(systemName: "moon.fill").font(.system(size: 6.5)).foregroundColor(.secondary.opacity(0.7)).tag(0)
+            Image(systemName: "moon.fill").font(.system(size: 6.5)).foregroundColor(.secondary.opacity(0.7)).tag(Mark.moon)
+            if let pace = pace, let outlook = pace.outlook {
+                if let end = outlook.runsOutAt {
+                    Text(DS.dateFormatter(template: pace.cycle.duration > 86_400 ? "EEEHHmm" : "HHmm").string(from: end))
+                        .font(.system(size: 9, weight: .semibold, design: .rounded).monospacedDigit())
+                        .foregroundColor(QuotaInsightStyle.usedUp).tag(Mark.runOut)
+                } else if let last = outlook.points.last {
+                    Text(InsightFormat.percent(last.median) + "%")
+                        .font(.system(size: 9, weight: .semibold, design: .rounded).monospacedDigit())
+                        .foregroundColor(brand).tag(Mark.landing)
+                }
+            }
         })
         .clipShape(PlotClip())
         .allowsHitTesting(false)
+    }
+
+    /// The likely courses as a fan that opens from now to the reset: four in
+    /// five end inside the outer band, half inside the inner one. The middle
+    /// course is dotted, set apart from the readings behind it. Along the
+    /// 100% line, red grows with the share of courses that have run out.
+    private func drawOutlook(_ outlook: QuotaOutlook, pace: QuotaPace, in context: inout GraphicsContext, size: CGSize) {
+        guard let first = outlook.points.first, let last = outlook.points.last, outlook.points.count > 1 else { return }
+        let startX = point(first.date, 0, size).x, endX = point(last.date, 0, size).x
+        func band(_ lower: KeyPath<QuotaOutlook.Point, Double>, _ upper: KeyPath<QuotaOutlook.Point, Double>) -> Path {
+            Path { path in
+                path.move(to: point(first.date, first[keyPath: upper], size))
+                for step in outlook.points.dropFirst() { path.addLine(to: point(step.date, step[keyPath: upper], size)) }
+                for step in outlook.points.reversed() { path.addLine(to: point(step.date, step[keyPath: lower], size)) }
+                path.closeSubpath()
+            }
+        }
+        func shade(_ from: Double, _ to: Double) -> GraphicsContext.Shading {
+            .linearGradient(Gradient(colors: [brand.opacity(from), brand.opacity(to)]),
+                            startPoint: CGPoint(x: startX, y: 0), endPoint: CGPoint(x: endX, y: 0))
+        }
+        context.fill(band(\.low, \.high), with: shade(0.2, 0.1))
+        context.fill(band(\.midLow, \.midHigh), with: shade(0.3, 0.16))
+
+        // The risk of having run out, along the 100% line.
+        let top = QuotaTrendScale.plotY(100, height: size.height)
+        for (from, to) in zip(outlook.points, outlook.points.dropFirst()) where to.spent > 0.02 {
+            let left = point(from.date, 0, size).x, right = point(to.date, 0, size).x
+            context.fill(Path(CGRect(x: left, y: top - 1.5, width: max(0.5, right - left), height: 3)),
+                         with: .color(QuotaInsightStyle.usedUp.opacity(0.12 + 0.78 * to.spent)))
+        }
+
+        var middle = Path()
+        middle.move(to: point(now, pace.usedPercent, size))
+        for step in pace.forecast { middle.addLine(to: point(step.date, step.percent, size)) }
+        context.stroke(middle, with: .color(brand), style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round, dash: [0.1, 4.2]))
+
+        // Where it ends: the range at the reset as a bracket, or the likely run-out.
+        let end = middle.currentPoint ?? point(last.date, last.median, size)
+        if outlook.runsOutAt == nil {
+            for (lower, upper, width) in [(last.low, last.high, 1.5), (last.midLow, last.midHigh, 4.0)] {
+                let from = point(last.date, upper, size).y, to = point(last.date, lower, size).y
+                let bar = CGRect(x: endX - 2.5 - width / 2, y: from, width: width, height: max(2, to - from))
+                context.fill(Path(roundedRect: bar, cornerRadius: width / 2), with: .color(brand.opacity(width > 2 ? 0.75 : 0.45)))
+            }
+        } else {
+            var drop = Path()
+            drop.move(to: CGPoint(x: end.x, y: end.y + 5))
+            drop.addLine(to: CGPoint(x: end.x, y: size.height - 6))
+            context.stroke(drop, with: .color(QuotaInsightStyle.usedUp.opacity(0.4)), style: StrokeStyle(lineWidth: 0.7, dash: [2, 2]))
+        }
+        let tint = outlook.runsOutAt == nil ? brand : QuotaInsightStyle.usedUp
+        let center = outlook.runsOutAt == nil ? CGPoint(x: endX - 2.5, y: end.y) : end
+        let dot = Path(ellipseIn: CGRect(x: center.x - 3.5, y: center.y - 3.5, width: 7, height: 7))
+        context.fill(dot, with: .color(Color(nsColor: .windowBackgroundColor)))
+        context.stroke(dot, with: .color(tint), lineWidth: 1.8)
+        if let label = context.resolveSymbol(id: outlook.runsOutAt == nil ? Mark.landing : Mark.runOut) {
+            // Beside the mark, inside the plot, and clear of the 100% line above it.
+            let leading = center.x - 8 - label.size.width
+            let position = leading > startX + 4 || center.x + 8 + label.size.width > size.width - 28
+                ? CGPoint(x: leading + label.size.width / 2, y: max(center.y, top + 11))
+                : CGPoint(x: center.x + 8 + label.size.width / 2, y: max(center.y, top + 11))
+            let backing = CGRect(x: position.x - label.size.width / 2 - 3, y: position.y - label.size.height / 2 - 0.5,
+                                 width: label.size.width + 6, height: label.size.height + 1)
+            context.fill(Path(roundedRect: backing, cornerRadius: 4), with: .color(Color(nsColor: .windowBackgroundColor).opacity(0.78)))
+            context.draw(label, at: position)
+        }
+    }
+
+    /// Last week at the same hours, as a thin line in the background.
+    private func drawPrevious(_ previous: ClaudeQuotaSeries, in context: inout GraphicsContext, size: CGSize) {
+        guard previous.samples.count > 1 else { return }
+        var line = Path()
+        for (index, sample) in previous.samples.enumerated() {
+            let next = point(sample.timestamp, sample.usedPercent, size)
+            guard index > 0 else { line.move(to: next); continue }
+            if previous.reset(before: index) != nil {
+                line.addLine(to: CGPoint(x: next.x, y: line.currentPoint?.y ?? next.y))
+            }
+            line.addLine(to: next)
+        }
+        context.stroke(line, with: .color(Color.secondary.opacity(0.45)), style: StrokeStyle(lineWidth: 1, lineJoin: .round))
     }
 
     private func point(_ date: Date, _ percent: Double, _ size: CGSize) -> CGPoint {
@@ -96,14 +212,14 @@ struct QuotaPaceOverlay: View, Equatable {
     /// The quiet stretches, faintly shaded with a moon where there is room.
     private func drawQuiet(_ pace: QuotaPace, in context: inout GraphicsContext, size: CGSize) {
         guard pace.followsRhythm, !pace.isExhausted else { return }
-        let moon = context.resolveSymbol(id: 0)
+        let moon = context.resolveSymbol(id: Mark.moon)
         for run in quiet {
             let left = scale.position(run.start, width: size.width), right = scale.position(run.end, width: size.width)
             guard right > left + 0.5 else { continue }
             let rect = CGRect(x: left, y: 0, width: right - left, height: size.height - 6)
             context.fill(Path(rect), with: .color(Color.primary.opacity(0.035)))
             if rect.width >= 12, let moon = moon {
-                context.draw(moon, at: CGPoint(x: rect.midX, y: 7))
+                context.draw(moon, at: CGPoint(x: rect.midX, y: size.height - 13))
             }
         }
     }
@@ -179,20 +295,46 @@ struct QuotaWindowBars: View, Equatable {
 struct QuotaPaceKey: View {
     /// Whether the forecast follows the usual rhythm, with its quiet hours shaded.
     var showsQuiet = false
+    var showsPrevious = false
+    var outlook: QuotaOutlook? = nil
+    var isWeekly = true
     var brand: Color = QuotaInsightStyle.brand
 
-    /// The lines on one row; the shaded marks join them, or take a second
-    /// row when the quiet hours are shown too.
+    /// What was used on the first row, what may come on the second (alone
+    /// under the 5-hour chart, whose lines have a key of their own).
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 12) {
-                lines
-                if !showsQuiet { usedUp }
-                Spacer(minLength: 0)
-            }
-            if showsQuiet {
+            if isWeekly {
                 HStack(spacing: 12) {
+                    swatch(L("Weekly usage"), color: brand, width: 2)
+                    if showsPrevious { swatch(L("Last week"), color: .secondary.opacity(0.5), width: 1) }
+                    dashed(L("Even pace"), color: QuotaInsightStyle.even)
                     usedUp
+                    Spacer(minLength: 0)
+                }
+            }
+            HStack(spacing: 12) {
+                if let outlook = outlook {
+                    HStack(spacing: 5) {
+                        Path { path in
+                            path.move(to: CGPoint(x: 1, y: 3)); path.addLine(to: CGPoint(x: 12, y: 3))
+                        }
+                        .stroke(brand, style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: [0.1, 4]))
+                        .frame(width: 13, height: 6)
+                        Text(L("Most likely"))
+                    }
+                    HStack(spacing: 5) {
+                        RoundedRectangle(cornerRadius: 1.5).fill(brand.opacity(0.18)).frame(width: 13, height: 9)
+                            .overlay(Rectangle().fill(brand.opacity(0.28)).frame(height: 4))
+                        Text(L("Likely range"))
+                    }
+                    .help(isWeekly
+                        ? L("%d possible courses, each put together from %d of your last days, hour by hour. Half end inside the dark band, four in five inside the light one.", QuotaForecaster.courses, outlook.basis)
+                        : L("How %d earlier 5-hour windows went on from this point, those used as fast as this one counting most. Half end inside the dark band, four in five inside the light one.", outlook.basis))
+                } else {
+                    dashed(L("Projected"), color: brand)
+                }
+                if showsQuiet {
                     HStack(spacing: 5) {
                         Image(systemName: "moon.fill").font(.system(size: 6.5))
                             .frame(width: 12, height: 9)
@@ -200,22 +342,12 @@ struct QuotaPaceKey: View {
                         Text(L("Usually idle"))
                     }
                     .help(L("The forecast follows how you used the quota hour by hour over the last 4 weeks, so the hours you are usually asleep or away add nothing."))
-                    Spacer(minLength: 0)
                 }
+                Spacer(minLength: 0)
             }
         }
         .font(.system(size: 9))
         .foregroundColor(.secondary)
-    }
-
-    @ViewBuilder
-    private var lines: some View {
-        swatch(L("Weekly usage")) { path in
-            path.move(to: CGPoint(x: 0, y: 3)); path.addLine(to: CGPoint(x: 12, y: 3))
-        }
-        .foregroundColor(brand)
-        dashed(L("Even pace"), color: QuotaInsightStyle.even)
-        dashed(L("Projected"), color: brand)
     }
 
     private var usedUp: some View {
@@ -225,10 +357,10 @@ struct QuotaPaceKey: View {
         }
     }
 
-    private func swatch(_ title: String, _ shape: @escaping (inout Path) -> Void) -> some View {
+    private func swatch(_ title: String, color: Color, width: CGFloat) -> some View {
         HStack(spacing: 5) {
-            Path(shape).stroke(style: StrokeStyle(lineWidth: 2, lineCap: .round)).frame(width: 12, height: 6)
-            Text(title).foregroundColor(.secondary)
+            Capsule().fill(color).frame(width: 12, height: width)
+            Text(title)
         }
     }
 
@@ -240,6 +372,56 @@ struct QuotaPaceKey: View {
             .stroke(color, style: StrokeStyle(lineWidth: 1.2, dash: [3, 2]))
             .frame(width: 12, height: 6)
             Text(title)
+        }
+    }
+}
+
+/// The forecast in words: where the window most likely ends, the range around
+/// that, and what today can still take. Numbers stand out from the text.
+struct QuotaOutlookNote: View {
+    let pace: QuotaPace
+    let isWeekly: Bool
+    let now: Date
+    /// An offer that ends before the reset, after which use counts in full again.
+    var ending: QuotaPromotion? = nil
+
+    var body: some View {
+        if let outlook = pace.outlook, !pace.isExhausted {
+            VStack(alignment: .leading, spacing: 3) {
+                sentence(outlook)
+                if let today = outlook.todayShare, isWeekly, today > 0.005 {
+                    marked(L("Up to **%@%%** more today keeps the week on course.",
+                             InsightFormat.percent(max(1, (100 - pace.usedPercent) * today))))
+                }
+                if let ending = ending {
+                    marked(L("The %@× offer ends %@; from then on use counts in full, as the forecast expects.",
+                             InsightFormat.multiple(ending.multiplier), InsightFormat.moment(ending.interval.end)))
+                }
+            }
+            .font(.system(size: 10.5).monospacedDigit())
+            .foregroundColor(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func sentence(_ outlook: QuotaOutlook) -> Text {
+        if let end = outlook.runsOutAt, let between = outlook.runsOutBetween {
+            return marked(L("Most likely gone **%@**, four times in five between %@ and %@.", time(end), time(between.start), time(between.end)))
+        }
+        let last = outlook.points.last
+        return marked(L("Most likely **%@%%** left at the reset, four times in five %@–%@%%.",
+                        InsightFormat.percent(100 - (last?.median ?? 0)), InsightFormat.percent(100 - (last?.high ?? 0)),
+                        InsightFormat.percent(100 - (last?.low ?? 0))))
+    }
+
+    private func time(_ date: Date) -> String {
+        DS.dateFormatter(template: isWeekly ? "EEEHHmm" : "HHmm").string(from: date)
+    }
+
+    /// `**…**` in primary color and semibold.
+    private func marked(_ text: String) -> Text {
+        text.components(separatedBy: "**").enumerated().reduce(Text("")) { result, part in
+            result + (part.offset % 2 == 1 ? Text(part.element).fontWeight(.semibold).foregroundColor(.primary) : Text(part.element))
         }
     }
 }
@@ -577,6 +759,8 @@ struct QuotaTrendHero: View {
     let now: Date
     /// Off when the remaining share is already shown just above.
     var showsRemaining = true
+    /// An offer that ends before the reset.
+    var ending: QuotaPromotion? = nil
     var brand: Color = QuotaInsightStyle.brand
 
     private var remaining: Double { max(0, 100 - last.usedPercent) }
@@ -584,7 +768,10 @@ struct QuotaTrendHero: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             if showsRemaining { headline } else { figures }
-            if let pace = pace, pace.isMeasured, !pace.isExhausted { gauge(pace) }
+            if let pace = pace, pace.isMeasured, !pace.isExhausted {
+                gauge(pace)
+                QuotaOutlookNote(pace: pace, isWeekly: isWeekly, now: now, ending: ending)
+            }
         }
     }
 
@@ -613,8 +800,30 @@ struct QuotaTrendHero: View {
                 Rectangle().fill(Color.primary.opacity(0.1)).frame(width: 0.5, height: 30)
                 figure(forecast.value, caption: forecast.caption, tint: forecast.tint)
             }
+            if let outlook = pace?.outlook, pace?.isExhausted != true {
+                Rectangle().fill(Color.primary.opacity(0.1)).frame(width: 0.5, height: 30)
+                chance(outlook.lastsChance)
+            }
         }
         .padding(.bottom, 1)
+    }
+
+    /// The chance that the window lasts to its reset, with an arc that fills to it.
+    private func chance(_ share: Double) -> some View {
+        let tint = share >= 0.7 ? QuotaInsightStyle.slow : share >= 0.35 ? QuotaInsightStyle.fast : QuotaInsightStyle.usedUp
+        // Never certain: it is a share of the courses, not a promise.
+        let text = share > 0.99 ? ">99%" : share < 0.01 ? "<1%" : InsightFormat.percent(share * 100) + "%"
+        return HStack(spacing: 7) {
+            ZStack {
+                Circle().stroke(Color.primary.opacity(0.08), lineWidth: 3)
+                Circle().trim(from: 0, to: CGFloat(max(0.02, min(1, share))))
+                    .stroke(tint, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+            }
+            .frame(width: 22, height: 22)
+            figure(text, caption: L("Lasts to reset"), tint: .primary)
+        }
+        .accessibilityElement(children: .combine)
     }
 
     private func figure(_ value: String, caption: String, tint: Color) -> some View {
@@ -640,12 +849,15 @@ struct QuotaTrendHero: View {
     }
 
     /// Used so far as a fill, with a tick where an even pace would be now.
-    private func gauge(_ pace: QuotaPace) -> some View {
-        let difference = pace.ahead
-        let text = abs(difference) < 1
+    static func paceText(_ pace: QuotaPace) -> String {
+        abs(pace.ahead) < 1
             ? L("Right on an even pace")
-            : difference > 0 ? L("%@%% more than an even pace", InsightFormat.percent(difference))
-                : L("%@%% less than an even pace", InsightFormat.percent(-difference))
+            : pace.ahead > 0 ? L("%@%% more than an even pace", InsightFormat.percent(pace.ahead))
+                : L("%@%% less than an even pace", InsightFormat.percent(-pace.ahead))
+    }
+
+    private func gauge(_ pace: QuotaPace) -> some View {
+        let difference = pace.ahead, text = Self.paceText(pace)
         let tint = difference > 3 ? QuotaInsightStyle.fast : brand
         return HStack(spacing: 8) {
             GeometryReader { geometry in
@@ -673,10 +885,26 @@ struct QuotaAllowanceFigures: View {
     let perWeek: Double
     /// Weekly share used now.
     let weeklyUsed: Double
+    var allowance: QuotaAllowance? = nil
 
     var body: some View {
         InsightPanel {
             HStack(alignment: .center, spacing: 14) {
+                if let allowance = allowance, let window = allowance.windowValue {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(alignment: .firstTextBaseline, spacing: 4) {
+                            Text("≈ " + InsightFormat.money(window))
+                                .font(.system(size: 18, weight: .medium, design: .rounded).monospacedDigit())
+                            if allowance.change != nil {
+                                Text(String(format: "%.1f×", allowance.reach))
+                                    .font(.system(size: 10, weight: .semibold, design: .rounded).monospacedDigit())
+                                    .foregroundColor(allowance.reach > 1 ? QuotaInsightStyle.slow : QuotaInsightStyle.usedUp)
+                            }
+                        }
+                        Text(L("Per full window")).font(.system(size: 10)).foregroundColor(.secondary).lineLimit(1)
+                    }
+                    Rectangle().fill(Color.primary.opacity(0.1)).frame(width: 0.5, height: 28)
+                }
                 figure(InsightFormat.count(perWeek), caption: L("Per week, used in full"))
                 Rectangle().fill(Color.primary.opacity(0.1)).frame(width: 0.5, height: 28)
                 figure(InsightFormat.count(max(0, 100 - weeklyUsed) / 100 * perWeek), caption: L("Left this week"))
@@ -692,7 +920,7 @@ struct QuotaAllowanceFigures: View {
                 Text(value).font(.system(size: 18, weight: .medium, design: .rounded).monospacedDigit())
                 Text(L("windows")).font(.system(size: 11)).foregroundColor(.secondary)
             }
-            Text(caption).font(.system(size: 10)).foregroundColor(.secondary)
+            Text(caption).font(.system(size: 10)).foregroundColor(.secondary).lineLimit(1).minimumScaleFactor(0.8)
         }
     }
 }
@@ -718,14 +946,16 @@ struct ClaudeUsageInsightsSection: View {
 /// `@State` without being observed.
 final class QuotaInsightsCache {
     private var history: [ClaudeQuotaSeries]?
+    private var meter = QuotaMeter.plain
     private var builtAt = Date.distantPast
     private var insights: ClaudeQuotaInsights?
 
     /// The insights for `history`, rebuilt when it changes or `now` moves on by more than `tolerance`.
-    func insights(history: [ClaudeQuotaSeries], now: Date, tolerance: TimeInterval = 30) -> ClaudeQuotaInsights? {
-        if history == self.history, abs(now.timeIntervalSince(builtAt)) < tolerance { return insights }
-        insights = ClaudeQuotaInsights.make(history: history, now: now)
+    func insights(history: [ClaudeQuotaSeries], now: Date, meter: QuotaMeter = .plain, tolerance: TimeInterval = 30) -> ClaudeQuotaInsights? {
+        if history == self.history, meter == self.meter, abs(now.timeIntervalSince(builtAt)) < tolerance { return insights }
+        insights = ClaudeQuotaInsights.make(history: history, now: now, meter: meter)
         self.history = history
+        self.meter = meter
         builtAt = now
         return insights
     }
@@ -760,13 +990,19 @@ struct ClaudeUsageInsightsCard: View {
     }
 
     var body: some View {
-        if let insights = cache.insights(history: activeHistory, now: now),
+        if let insights = cache.insights(history: activeHistory, now: now, meter: dashboard.quotaMeter),
            insights.habits.grid.contains(where: { $0.contains { $0 > 0 } })
         {
             VStack(alignment: .leading, spacing: 14) {
                 header
                 tileGrid(tiles(insights))
-                InsightPanel { QuotaScaleSection(trend: insights.scale, costLine: costLine, brand: brand) }
+                InsightPanel {
+                    if let allowance = dashboard.quotaAllowance {
+                        QuotaAllowanceSection(allowance: allowance, trend: insights.scale, brand: brand)
+                    } else {
+                        QuotaScaleSection(trend: insights.scale, costLine: costLine, brand: brand)
+                    }
+                }
                 InsightPanel { QuotaHabitHeatmap(habits: insights.habits, brand: brand) }
             }
         }
@@ -832,6 +1068,12 @@ struct ClaudeUsageInsightsCard: View {
         }
         if let runsOut = pace.runsOutAt {
             let early = InsightFormat.duration(pace.cycle.end.timeIntervalSince(runsOut), now: now)
+            if let outlook = pace.outlook, let between = outlook.runsOutBetween {
+                return Tile(id: "pace", symbol: "speedometer", tint: QuotaInsightStyle.fast, label: label,
+                            value: L("Runs out %@", InsightFormat.moment(runsOut)),
+                            detail: L("%@ before the reset; four times in five between %@ and %@.", early,
+                                      InsightFormat.moment(between.start), InsightFormat.moment(between.end)))
+            }
             return Tile(id: "pace", symbol: "speedometer", tint: QuotaInsightStyle.fast, label: label,
                         value: L("Runs out %@", InsightFormat.moment(runsOut)),
                         detail: pace.followsRhythm
@@ -839,6 +1081,13 @@ struct ClaudeUsageInsightsCard: View {
                             : L("%@ before the reset, at the last day's rate.", early))
         }
         let left = InsightFormat.percent(100 - pace.projectedAtReset(now: now))
+        if let outlook = pace.outlook, let end = outlook.points.last {
+            return Tile(id: "pace", symbol: "speedometer", tint: QuotaInsightStyle.slow, label: label,
+                        value: L("Lasts the week"),
+                        detail: L("%@%% likely; most probably %@%% left, %@–%@%% four times in five.",
+                                  InsightFormat.percent(outlook.lastsChance * 100), left,
+                                  InsightFormat.percent(100 - end.high), InsightFormat.percent(100 - end.low)))
+        }
         return Tile(id: "pace", symbol: "speedometer", tint: QuotaInsightStyle.slow, label: label,
                     value: L("Lasts the week"),
                     detail: pace.followsRhythm
@@ -852,7 +1101,8 @@ struct ClaudeUsageInsightsCard: View {
             return Tile(id: "change", symbol: "arrow.left.arrow.right", tint: .secondary, label: label,
                         value: "—", detail: L("Compared once this week has 12 hours of readings."))
         }
-        let detail = L("Weekly quota used per hour.")
+        let detail = dashboard.quotaMeter.promotion(at: now) == nil ? L("Weekly quota used per hour.")
+            : L("Use per hour, with the running offer taken into account.")
         if abs(change) < 0.1 {
             return Tile(id: "change", symbol: "equal", tint: QuotaInsightStyle.calm, label: label,
                         value: L("About the same"), detail: detail)
@@ -941,7 +1191,9 @@ struct QuotaScaleSection: View {
         }
     }
 
-    private var caption: String {
+    private var caption: String { Self.caption(for: trend) }
+
+    static func caption(for trend: QuotaScaleTrend) -> String {
         guard let shift = trend.shift else { return L("Steady: no clear change in the weekly allowance.") }
         let day = InsightFormat.day(shift.day)
         let after = InsightFormat.count(shift.after), before = InsightFormat.count(shift.before)

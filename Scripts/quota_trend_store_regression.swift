@@ -151,3 +151,25 @@ require(ProviderSnapshot.quotaDidReset(from: zaiSnapshot(80, reset: nil), to: za
 require(ProviderSnapshot.quotaDidReset(from: zaiSnapshot(100, reset: windowEnd), to: zaiSnapshot(0, reset: windowEnd)),
         "a reset card (same reset time, usage back to zero) was not detected")
 print("Quota reset detection regression passed.")
+
+// Several windows of one length: each is compared with the one in its own place.
+func pools(_ first: Double, _ second: Double, firstReset: Date, error: Bool = false) -> ProviderSnapshot {
+    ProviderSnapshot(provider: "gemini", version: nil, source: "api", status: nil,
+        usage: error ? nil : UsageSnapshot(primary: RateWindow(usedPercent: first, windowMinutes: 1440, resetsAt: firstReset),
+            secondary: RateWindow(usedPercent: second, windowMinutes: 1440, resetsAt: windowEnd), tertiary: nil, updatedAt: start,
+            identity: nil, accountEmail: "first@example.com", accountOrganization: nil, loginMethod: nil),
+        credits: nil, account: nil, plan: nil, error: error ? ProviderError(message: "offline") : nil, rawJSON: nil)
+}
+let quiet = pools(60, 5, firstReset: windowEnd)
+require(!ProviderSnapshot.quotaDidReset(from: quiet, to: quiet), "two unchanged windows of one length read as a reset")
+require(ProviderSnapshot.quotaDidReset(from: quiet, to: pools(0, 5, firstReset: windowEnd.addingTimeInterval(86_400))),
+        "a reset of one of two equal windows was missed")
+
+// A failed reading names no account; the only one there is keeps its ID.
+let failed = pools(0, 0, firstReset: windowEnd, error: true)
+require(failed.id != quiet.id, "a failed reading has no account of its own")
+require(ProviderSnapshot.keepingIdentity(of: [quiet], in: [failed])[0].id == quiet.id, "the account's ID was lost with a failed reading")
+let otherAccount = ProviderSnapshot(provider: "gemini", version: nil, source: "api", status: nil, usage: nil, credits: nil,
+    account: "second@example.com", plan: nil, error: nil, rawJSON: nil)
+require(ProviderSnapshot.keepingIdentity(of: [quiet, otherAccount], in: [failed])[0].id == failed.id, "an ID was guessed between two accounts")
+print("Equal-length windows and account identity regression passed.")

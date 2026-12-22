@@ -160,7 +160,7 @@ do {
     writeSQLiteDB(
         at: convDir.appendingPathComponent("session-1.db"),
         genBlobs: [
-            makeGenBlob(stepUUID: "uuid-1", botID: "bot-1", model: "gemini-4-carbon", input: 1000, output: 200, cacheRead: 3000, reasoning: 300, responseID: "r1", seconds: nil),
+            makeGenBlob(stepUUID: "uuid-1", botID: "bot-1", model: "gemini-3.8-flash-n", input: 1000, output: 200, cacheRead: 3000, reasoning: 300, responseID: "r1", seconds: nil),
             makeGenBlob(stepUUID: "uuid-2", botID: "bot-2", model: "gemini-4-argon", input: 500, output: 100, cacheRead: 0, reasoning: 50, responseID: "r2", seconds: nil),
         ],
         stepBlobs: [
@@ -172,7 +172,7 @@ do {
     writeSQLiteDB(
         at: appDir.appendingPathComponent("conversations/session-1.db"),
         genBlobs: [
-            makeGenBlob(stepUUID: "uuid-1", botID: "bot-1", model: "gemini-4-carbon", input: 1000, output: 200, cacheRead: 3000, reasoning: 300, responseID: "r1", seconds: nil),
+            makeGenBlob(stepUUID: "uuid-1", botID: "bot-1", model: "gemini-3.8-flash-n", input: 1000, output: 200, cacheRead: 3000, reasoning: 300, responseID: "r1", seconds: nil),
             makeGenBlob(stepUUID: "uuid-2", botID: "bot-2", model: "gemini-4-argon", input: 500, output: 100, cacheRead: 0, reasoning: 50, responseID: "r2", seconds: nil),
         ],
         stepBlobs: [
@@ -192,10 +192,10 @@ do {
     }
     require(payload.last30DaysTokens == 5150, "expected deduplicated 4500 + 650 = 5150 tokens, got \(String(describing: payload.last30DaysTokens))")
     require(payload.sessionTokens == 650, "expected today tokens = 650")
-    require(payload.last30DaysCostUSD == nil, "Gemini 4 models must stay unpriced")
+    require(payload.last30DaysCostUSD == nil, "models without a public price must stay unpriced")
     let thirtyDayEstimate = payload.costEstimate(dayCount: 30, now: fixedNow, calendar: utcCalendar)
-    require(thirtyDayEstimate.knownCost == nil, "Gemini 4 knownCost must be nil")
-    require(thirtyDayEstimate.unpricedModels == ["gemini-4-argon", "gemini-4-carbon"], "unpriced models list mismatch")
+    require(thirtyDayEstimate.knownCost == nil, "their knownCost must be nil")
+    require(thirtyDayEstimate.unpricedModels == ["gemini-3.8-flash-n", "gemini-4-argon"], "unpriced models list mismatch")
 
     let json = AntigravityLocalUsage.supplementJSON(environment: ["HOME": home.path], now: fixedNow, calendar: utcCalendar)
     let snapshot = ProviderSnapshot(
@@ -235,18 +235,22 @@ do {
             // gemini-3.1-pro-low -> gemini-3.1-pro-preview ($2 in, $0.2 cacheRead, $12 out):
             // 1000*2e-6 + 1000*0.2e-6 + 500*12e-6 = 0.002 + 0.0002 + 0.006 = 0.0082
             makeGenBlob(model: "gemini-3.1-pro-low", input: 1000, output: 400, cacheRead: 1000, reasoning: 100, responseID: "m1", seconds: todaySeconds),
-            // Unpriced Gemini 4 Carbon
-            makeGenBlob(model: "gemini-4-carbon", input: 500, output: 50, cacheRead: 0, reasoning: 0, responseID: "u1", seconds: todaySeconds),
+            // gemini-4-carbon ($4 in, $0.2 cacheRead, $20 out): 1000*4e-6 + 1000*0.2e-6 + 100*20e-6 = 0.0062
+            makeGenBlob(model: "gemini-4-carbon", input: 1000, output: 100, cacheRead: 1000, reasoning: 0, responseID: "c4", seconds: todaySeconds),
+            // claude-opus-5-5-medium -> claude-opus-5-5 ($4 in, $20 out): 1000*4e-6 + 100*20e-6 = 0.006
+            makeGenBlob(model: "claude-opus-5-5-medium", input: 1000, output: 100, cacheRead: 0, reasoning: 0, responseID: "o5", seconds: todaySeconds),
+            // Unpriced Gemini 4 Argon
+            makeGenBlob(model: "gemini-4-argon", input: 500, output: 50, cacheRead: 0, reasoning: 0, responseID: "u1", seconds: todaySeconds),
         ])
 
     let json = AntigravityLocalUsage.supplementJSON(environment: ["HOME": home.path], now: fixedNow, calendar: utcCalendar)
     let payload = CostHistoryPayloadParser.payload(provider: "antigravity", fromJSON: json)!
-    let expectedKnown = 0.016 + 0.00002682 + 0.0082
+    let expectedKnown = 0.016 + 0.00002682 + 0.0082 + 0.0062 + 0.006
     let pricedEstimate = payload.costEstimate(dayCount: 30, now: fixedNow, calendar: utcCalendar)
     let actualKnown = pricedEstimate.knownCost ?? .nan
     require(abs(actualKnown - expectedKnown) < 1e-10, "priced subtotal mismatch: \(actualKnown) vs \(expectedKnown)")
-    require(pricedEstimate.isPartial, "mixed priced + Gemini 4 must be marked partial")
-    require(pricedEstimate.unpricedModels == ["gemini-4-carbon"], "expected only gemini-4-carbon unpriced")
+    require(pricedEstimate.isPartial, "mixed priced + unpriced must be marked partial")
+    require(pricedEstimate.unpricedModels == ["gemini-4-argon"], "expected only gemini-4-argon unpriced")
 }
 
 // 4. Contradictory copied rows are withheld rather than publishing corrupted totals.
@@ -675,6 +679,24 @@ do {
     require(results.statusLine?.planTier == "Google AI Pro", "probe statusLine tier mismatch: \(String(describing: results.statusLine))")
     require(results.fallback?.email == "fallback@example.com", "probe fallback email mismatch: \(String(describing: results.fallback))")
     require(results.fallback?.authMethod == "Google OAuth", "probe fallback authMethod mismatch")
+}
+
+// 14. When the fullest window resets, the headline moves to another one; what
+// that had used all along is no new use.
+do {
+    func reading(_ first: Double, _ second: Double, firstReset: Date) -> ProviderSnapshot {
+        ProviderSnapshot(provider: "gemini", version: nil, source: "api", status: nil,
+            usage: UsageSnapshot(primary: RateWindow(usedPercent: first, windowMinutes: 1440, resetsAt: firstReset),
+                secondary: RateWindow(usedPercent: second, windowMinutes: 1440, resetsAt: fixedNow.addingTimeInterval(7200)), tertiary: nil,
+                updatedAt: fixedNow, identity: nil, accountEmail: "user@example.com", accountOrganization: nil, loginMethod: nil),
+            credits: nil, account: nil, plan: nil, error: nil, rawJSON: nil)
+    }
+    let store = ProviderActivityStore(storageDirectory: root.appendingPathComponent("activity"))
+    _ = store.record(snapshot: reading(60, 40, firstReset: fixedNow.addingTimeInterval(600)), now: fixedNow)
+    let after = store.record(snapshot: reading(0, 40, firstReset: fixedNow.addingTimeInterval(87_000)), now: fixedNow.addingTimeInterval(900))
+    require(after.isEmpty, "another window's old use counted as new: \(after)")
+    let used = store.record(snapshot: reading(0, 46, firstReset: fixedNow.addingTimeInterval(87_000)), now: fixedNow.addingTimeInterval(1800))
+    require(used.map(\.points) == [6], "real use of the window now shown was missed: \(used)")
 }
 
 print("Antigravity local usage regression tests passed.")

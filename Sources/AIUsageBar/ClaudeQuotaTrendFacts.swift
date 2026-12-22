@@ -14,6 +14,8 @@ struct QuotaTrendFacts {
     /// for drawing once for the whole history, so the curve keeps its shape while scrolled.
     let drawnLane: ClaudeQuotaSeries?
     let drawnCompanion: ClaudeQuotaSeries?
+    /// The week before, moved onto this one, for the insights weekly view.
+    let drawnPrevious: ClaudeQuotaSeries?
     let laneCycles: [ClaudeQuotaSeries.Cycle]
     let weeklyCycles: [ClaudeQuotaSeries.Cycle]
     let fiveHourCycles: [ClaudeQuotaSeries.Cycle]
@@ -32,7 +34,8 @@ struct QuotaTrendFacts {
 
     var isWeekly: Bool { lane?.id == "weekly" }
 
-    init(history: [ClaudeQuotaSeries], selected: String, insights: Bool, subscriptionDate: Date?, now: Date) {
+    init(history: [ClaudeQuotaSeries], selected: String, insights: Bool, subscriptionDate: Date?, now: Date,
+         meter: QuotaMeter = .plain) {
         self.now = now
         self.subscriptionDate = subscriptionDate
         let lane = history.first { $0.id == selected } ?? history.first
@@ -53,9 +56,9 @@ struct QuotaTrendFacts {
         if !insights {
             pace = nil
         } else if isWeekly {
-            pace = ClaudeQuotaInsights.weeklyPace(history: history, now: now)
+            pace = ClaudeQuotaInsights.weeklyPace(history: history, now: now, meter: meter)
         } else {
-            pace = lane?.pace(now: now, lookback: 3600)
+            pace = lane.flatMap { ClaudeQuotaInsights.fiveHourPace($0, cycles: laneCycles, now: now, meter: meter) }
         }
         self.pace = pace
         quiet = pace?.quietRuns(now: now) ?? []
@@ -86,6 +89,7 @@ struct QuotaTrendFacts {
         let bucket = currentRange.duration / 400
         drawnLane = lane?.thinned(bucket: bucket)
         drawnCompanion = isWeekly ? nil : weeklyLane?.thinned(bucket: bucket)
+        drawnPrevious = isWeekly && insights ? lane?.moved(from: currentRange).thinned(bucket: bucket * 2) : nil
 
         if !isWeekly, let weekly = weeklyLane, let fiveHour = fiveHourLane {
             allowance = insights ? nil : ClaudeQuotaSeries.fiveHourWindowsPerWeek(fiveHour: fiveHour, weekly: weekly, now: now)
@@ -105,6 +109,18 @@ struct QuotaTrendFacts {
     }
 }
 
+extension ClaudeQuotaSeries {
+    /// The readings of the stretch just before `range`, as long as it is, moved onto it.
+    func moved(from range: DateInterval) -> ClaudeQuotaSeries {
+        let before = DateInterval(start: range.start.addingTimeInterval(-range.duration), end: range.start)
+        let samples = within(before).samples.filter { before.contains($0.timestamp) && $0.timestamp < before.end }
+        return ClaudeQuotaSeries(id: id, title: title, samples: samples.map {
+            ClaudeQuotaSample(timestamp: $0.timestamp.addingTimeInterval(range.duration), usedPercent: $0.usedPercent,
+                              resetsAt: $0.resetsAt?.addingTimeInterval(range.duration))
+        })
+    }
+}
+
 /// Holds the trend's facts between frames. It lives in `@State` but is not
 /// observed, so filling it never redraws anything by itself.
 final class QuotaTrendCache {
@@ -113,6 +129,7 @@ final class QuotaTrendCache {
         let selected: String
         let insights: Bool
         let subscriptionDate: Date?
+        var meter = QuotaMeter.plain
     }
 
     private var key: Key?
@@ -122,7 +139,7 @@ final class QuotaTrendCache {
     func facts(for key: Key, now: Date, tolerance: TimeInterval = 30) -> QuotaTrendFacts {
         if let facts = facts, key == self.key, abs(now.timeIntervalSince(facts.now)) < tolerance { return facts }
         let built = QuotaTrendFacts(history: key.history, selected: key.selected, insights: key.insights,
-                                    subscriptionDate: key.subscriptionDate, now: now)
+                                    subscriptionDate: key.subscriptionDate, now: now, meter: key.meter)
         self.key = key
         facts = built
         return built

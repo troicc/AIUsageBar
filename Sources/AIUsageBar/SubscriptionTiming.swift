@@ -13,6 +13,8 @@ struct SubscriptionTiming: Hashable {
     var isEstimated = false
     /// A manual date that passed while the plan stayed active, moved on by whole months.
     var rolledForward = false
+    /// The date months are counted from: a shorter month moves `date` off the 31st, not this.
+    var anchor: Date? = nil
 
     static func preferenceKey(for snapshot: ProviderSnapshot) -> String {
         // Claude CLI metadata may identify an account without changing its history ID.
@@ -35,11 +37,11 @@ struct SubscriptionTiming: Hashable {
         {
             guard active else { return Self(date: date, kind: kind, isManual: true) }
             let next = nextMonthly(from: date, onOrAfter: calendar.startOfDay(for: now), calendar: calendar)
-            return Self(date: next, kind: kind, isManual: true, rolledForward: next != date)
+            return Self(date: next, kind: kind, isManual: true, rolledForward: next != date, anchor: date)
         }
         guard let started = started, started <= now else { return nil }
         let next = nextMonthly(from: started, onOrAfter: now.addingTimeInterval(1), calendar: calendar)
-        return Self(date: next, kind: .renews, isManual: false, isEstimated: true)
+        return Self(date: next, kind: .renews, isManual: false, isEstimated: true, anchor: started)
     }
 
     /// The first of `anchor`, one month later, two months later, … that is on
@@ -70,6 +72,7 @@ struct SubscriptionTiming: Hashable {
 
     var dateText: String {
         let formatter = DateFormatter()
+        formatter.locale = L10n.locale
         formatter.dateStyle = .medium
         formatter.timeStyle = isManual ? .none : .short
         return formatter.string(from: date)

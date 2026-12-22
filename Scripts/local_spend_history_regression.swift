@@ -156,4 +156,18 @@ _ = LocalSpendHistoryStore(directoryURL: futureDirectory, calendar: calendar).re
     provider: "moonshot", accountKey: "future", rawJSON: balanceJSON(10), now: start)
 require((try? Data(contentsOf: futureURL)) == futureBytes, "newer-format history was overwritten")
 
+// A balance that does not move needs only its first and last reading.
+let flatDirectory = directory.appendingPathComponent("flat", isDirectory: true)
+let flatStore = LocalSpendHistoryStore(directoryURL: flatDirectory, calendar: calendar, minimumSampleInterval: 0)
+let noon = beforeMidnight.addingTimeInterval(-12 * 3600)
+for minute in 0..<200 {
+    _ = flatStore.record(provider: "moonshot", accountKey: "flat", rawJSON: balanceJSON(80), now: noon.addingTimeInterval(Double(minute) * 60))
+}
+let dropped = localSpend(flatStore.record(provider: "moonshot", accountKey: "flat", rawJSON: balanceJSON(77),
+                                          now: noon.addingTimeInterval(200 * 60)))
+require(number(dropped, "todaySpend") == 3, "spend after a flat stretch was lost")
+let flatFile = try! JSONSerialization.jsonObject(with: Data(contentsOf: flatDirectory.appendingPathComponent("local-spend-history.json"))) as! [String: Any]
+let flatLedgers = flatFile["ledgers"] as! [String: [String: Any]]
+require(flatLedgers.values.allSatisfy { ($0["samples"] as! [Any]).count == 3 }, "a flat stretch keeps every reading")
+
 print("Local spend history regression tests passed.")

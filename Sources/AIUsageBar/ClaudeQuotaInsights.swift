@@ -32,6 +32,24 @@ struct QuotaPace: Hashable {
     /// The rhythm the forecast follows, and the factor that matches it to the recent rate.
     var rhythm: QuotaUsageRhythm?
     var rhythmScale: Double = 0
+    /// The range of courses the window may take, where there is enough history for one.
+    var outlook: QuotaOutlook?
+
+    /// Takes over the outlook's middle course as the forecast.
+    mutating func adopt(_ outlook: QuotaOutlook, rhythm: QuotaUsageRhythm? = nil) {
+        self.outlook = outlook
+        isMeasured = true
+        runsOutAt = outlook.runsOutAt
+        if let rhythm = rhythm { self.rhythm = rhythm }
+        forecast = []
+        for point in outlook.points.dropFirst() {
+            if let end = outlook.runsOutAt, point.date >= end {
+                forecast.append(Point(date: end, percent: 100))
+                break
+            }
+            forecast.append(Point(date: point.date, percent: point.median))
+        }
+    }
 
     struct Point: Hashable {
         let date: Date
@@ -164,6 +182,13 @@ struct QuotaUsageRhythm: Hashable {
             let slot = Self.slot(piece.start, calendar: calendar)
             seen[slot.weekday][slot.hour] += piece.duration / 3600
         }
+        return QuotaUsageRhythm(done: points, seen: seen, calendar: calendar)
+    }
+}
+
+extension QuotaUsageRhythm {
+    /// From the points used and the hours that passed, by weekday and hour.
+    init?(done points: [[Double]], seen: [[Double]], calendar: Calendar) {
         guard points.joined().reduce(0, +) > 0 else { return nil }
         let hourly: [Double] = (0..<24).map { (hour: Int) -> Double in
             let total: Double = points.reduce(0.0) { $0 + $1[hour] }
@@ -176,7 +201,7 @@ struct QuotaUsageRhythm: Hashable {
                 return hours >= 2 ? (hourly[hour] + points[weekday][hour] / hours) / 2 : hourly[hour]
             }
         }
-        return QuotaUsageRhythm(grid: grid, calendar: calendar)
+        self.init(grid: grid, calendar: calendar)
     }
 }
 
@@ -226,28 +251,44 @@ struct ClaudeQuotaInsights: Hashable {
 
     /// Habits cover the last four weeks; the five-hour drain the last two.
     static func make(history: [ClaudeQuotaSeries], now: Date = Date(),
-                     calendar: Calendar = .current) -> ClaudeQuotaInsights?
+                     calendar: Calendar = .current, meter: QuotaMeter = .plain) -> ClaudeQuotaInsights?
     {
         guard let fiveHour = history.first(where: { $0.id == "five-hour" }) else { return nil }
         let weekly = history.first { $0.id == "weekly" }
         return ClaudeQuotaInsights(
-            weeklyPace: weeklyPace(history: history, now: now, calendar: calendar),
-            fiveHourPace: fiveHour.pace(now: now, lookback: 3600),
+            weeklyPace: weeklyPace(history: history, now: now, calendar: calendar, meter: meter),
+            fiveHourPace: fiveHourPace(fiveHour, cycles: fiveHour.cycles(), now: now, meter: meter),
             scale: weekly.map { scaleTrend(fiveHour: fiveHour, weekly: $0, calendar: calendar) }
                 ?? QuotaScaleTrend(points: [], current: nil, shift: nil),
             habits: habits(fiveHour: fiveHour, now: now, calendar: calendar),
-            paceChange: weekly.flatMap { paceChange(weekly: $0, now: now) })
+            paceChange: weekly.flatMap { paceChange(weekly: $0, now: now, meter: meter) })
     }
 
     /// The weekly window's pace, its forecast following the usual rhythm of
     /// the week (from the finer 5-hour readings when there are any).
     static func weeklyPace(history: [ClaudeQuotaSeries], now: Date = Date(),
-                           calendar: Calendar = .current) -> QuotaPace?
+                           calendar: Calendar = .current, meter: QuotaMeter = .plain) -> QuotaPace?
     {
         guard let weekly = history.first(where: { $0.id == "weekly" }) else { return nil }
+        if let ahead = QuotaForecaster.weekly(history: history, now: now, meter: meter, calendar: calendar),
+           var pace = weekly.pace(now: now, lookback: 86_400)
+        {
+            pace.adopt(ahead.outlook, rhythm: ahead.rhythm)
+            return pace
+        }
         let source = history.first { $0.id == "five-hour" } ?? weekly
         return weekly.pace(now: now, lookback: 86_400,
                            rhythm: QuotaUsageRhythm.make(from: source, now: now, calendar: calendar))
+    }
+
+    /// The 5-hour window's pace, its forecast from how earlier windows went on;
+    /// a straight line at the last hour's rate until there are enough of them.
+    static func fiveHourPace(_ lane: ClaudeQuotaSeries, cycles: [ClaudeQuotaSeries.Cycle], now: Date = Date(),
+                             meter: QuotaMeter = .plain) -> QuotaPace?
+    {
+        guard var pace = lane.pace(now: now, lookback: 3600) else { return nil }
+        if let outlook = QuotaForecaster.fiveHour(lane, cycles: cycles, now: now, meter: meter) { pace.adopt(outlook) }
+        return pace
     }
 
     // MARK: Scale
@@ -357,7 +398,8 @@ struct ClaudeQuotaInsights: Hashable {
 
     /// Points per hour in this weekly window so far, against the previous
     /// window up to when it was used up (or its end).
-    static func paceChange(weekly: ClaudeQuotaSeries, now: Date) -> Double? {
+    /// Compared as work, so an offer that makes use count half in one of them is not taken for a slower pace.
+    static func paceChange(weekly: ClaudeQuotaSeries, now: Date, meter: QuotaMeter = .plain) -> Double? {
         let cycles = weekly.cycles()
         guard cycles.count >= 2, let current = cycles.last, current.interval.end > now else { return nil }
         let previous = cycles[cycles.count - 2]
@@ -365,8 +407,12 @@ struct ClaudeQuotaInsights: Hashable {
         let previousEnd = previous.exhausted.first?.start ?? previous.interval.end
         let previousSpan = DateInterval(start: previous.interval.start, end: max(previous.interval.start, previousEnd))
         guard currentSpan.duration >= 12 * 3600, previousSpan.duration >= 12 * 3600 else { return nil }
-        let currentRate = weekly.consumedPoints(in: currentSpan) / currentSpan.duration
-        let previousRate = weekly.consumedPoints(in: previousSpan) / previousSpan.duration
+        func work(in span: DateInterval) -> Double {
+            weekly.within(span).consumptionSteps(since: span.start).filter { $0.timestamp <= span.end }
+                .reduce(0) { $0 + $1.points * meter.multiplier(at: $1.timestamp) }
+        }
+        let currentRate = work(in: currentSpan) / currentSpan.duration
+        let previousRate = work(in: previousSpan) / previousSpan.duration
         guard previousRate > 0, currentRate > 0 else { return nil }
         return currentRate / previousRate - 1
     }

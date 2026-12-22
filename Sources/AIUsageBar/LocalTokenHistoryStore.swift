@@ -232,6 +232,16 @@ final class LocalTokenHistoryStore {
                 snapshot: snapshot,
                 accountID: accountID,
                 payload: payload))
+            if payload.scanIsPartial == true {
+                // A scan that could not read everything may only add to a day, never take from it.
+                var stored: [Date: Double] = [:], scanned: [Date: Double] = [:]
+                for old in recordsByID.values where old.accountID == accountID && old.source == "\(snapshot.provider).costHistory" {
+                    stored[old.timestamp, default: 0] += old.totalTokens
+                }
+                for record in incoming { scanned[record.timestamp, default: 0] += record.totalTokens }
+                incoming.removeAll { scanned[$0.timestamp, default: 0] < stored[$0.timestamp, default: 0] }
+                replacementDates = Set(incoming.map(\.timestamp))
+            }
         }
 
         // For providers without a typed contract, accept only explicitly dated
@@ -247,9 +257,17 @@ final class LocalTokenHistoryStore {
         var changed = false
         // Replace corrected day buckets atomically, including an older all-model
         // bucket. Keep a byte-for-byte backup before the first schema enrichment.
+        // Days are kept by their local midnight. After a change of time zone the
+        // same days come back with another one; the old rows make way for them.
+        let firstDay = replacementDates.min(), lastDay = replacementDates.max()
+        func isFromAnotherZone(_ date: Date) -> Bool {
+            guard let firstDay = firstDay, let lastDay = lastDay, Calendar.current.startOfDay(for: date) != date else { return false }
+            return date > firstDay.addingTimeInterval(-86_400) && date < lastDay.addingTimeInterval(86_400)
+        }
         let replaced = recordsByID.values.filter {
             ($0.accountID == accountID || $0.accountID.hasPrefix(accountID + "::")) &&
-                $0.source == "\(snapshot.provider).costHistory" && replacementDates.contains($0.timestamp)
+                $0.source == "\(snapshot.provider).costHistory" &&
+                (replacementDates.contains($0.timestamp) || isFromAnotherZone($0.timestamp))
         }
         let incomingIDs = Set(incoming.map(\.id))
         let obsolete = replaced.filter { !incomingIDs.contains($0.id) }
@@ -277,6 +295,37 @@ final class LocalTokenHistoryStore {
             save()
         }
         return dashboardPayload(accountID: accountID, now: now)
+    }
+
+    /// The local logs name no account, so a day read from them is filed under
+    /// whichever account was signed in at the time, and again under the next
+    /// one. Over all accounts it counts once: from the account with the
+    /// fullest reading of that day.
+    static func oncePerDay(_ records: [TokenHistoryRecord]) -> [TokenHistoryRecord] {
+        func day(_ record: TokenHistoryRecord) -> String { "\(record.providerID)|\(record.timestamp.timeIntervalSince1970)" }
+        var totals: [String: [String: Double]] = [:]
+        for record in records where record.source.hasSuffix(".costHistory") {
+            totals[day(record), default: [:]][record.accountID, default: 0] += record.totalTokens
+        }
+        let kept = totals.mapValues { accounts in
+            accounts.max { $0.value == $1.value ? $0.key > $1.key : $0.value < $1.value }?.key
+        }
+        return records.filter { !$0.source.hasSuffix(".costHistory") || kept[day($0)] == $0.accountID }
+    }
+
+    /// The priced local use of `snapshot`'s account, day by day.
+    func dailyModelCosts(for snapshot: ProviderSnapshot) -> [DailyModelCost] {
+        let account = Self.accountID(for: snapshot), provider = snapshot.provider.lowercased()
+        var days: [Date: [String: Double]] = [:]
+        for record in recordsByID.values where record.bucket == .day && record.accountID == account
+            && record.providerID.lowercased() == provider
+        {
+            for row in record.modelBreakdowns ?? [] {
+                guard let cost = row.cost, cost.isFinite, cost > 0 else { continue }
+                days[record.timestamp, default: [:]][row.modelName, default: 0] += cost
+            }
+        }
+        return days.map { DailyModelCost(day: $0.key, costs: $0.value) }.sorted { $0.day < $1.day }
     }
 
     func accounts() -> [TokenHistoryAccount] {
@@ -310,9 +359,8 @@ final class LocalTokenHistoryStore {
         range: TokenHistoryRange,
         now: Date = Date()
     ) -> TokenHistoryReport {
-        let accountRecords = sortedRecords(accountID: accountID).filter {
-            accountID != nil || !$0.providerID.hasPrefix("claude-code-")
-        }
+        let accountRecords = accountID != nil ? sortedRecords(accountID: accountID)
+            : Self.oncePerDay(sortedRecords(accountID: nil).filter { !$0.providerID.hasPrefix("claude-code-") })
         let cutoff = range.cutoff(now: now, calendar: calendar)
         let visible = accountRecords.filter { record in
             guard let cutoff = cutoff else { return true }
@@ -454,10 +502,11 @@ final class LocalTokenHistoryStore {
         let records = sortedRecords(accountID: accountID).filter {
             range == nil || accountID != nil || !$0.providerID.hasPrefix("claude-code-")
         }
-        guard let range = range,
-              let cutoff = range.cutoff(now: now, calendar: calendar)
-        else { return records }
-        return records.filter { $0.timestamp >= cutoff && $0.timestamp <= now }
+        // Without a range or account this is the whole ledger, as a backup.
+        guard let range = range else { return records }
+        let counted = accountID == nil ? Self.oncePerDay(records) : records
+        guard let cutoff = range.cutoff(now: now, calendar: calendar) else { return counted }
+        return counted.filter { $0.timestamp >= cutoff && $0.timestamp <= now }
     }
 
     private func chartPoints(

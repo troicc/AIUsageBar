@@ -190,19 +190,16 @@ struct ClaudeQuotaSeries: Hashable, Identifiable {
 
     /// The subscription month that contains `now`, given any renewal or
     /// expiry date (rolled by whole months). Without one, the last 30 days.
+    /// Counted from the anchor itself, so a subscription on the 31st keeps it in every month that has one.
     static func billingCycle(now: Date, anchor: Date?, calendar: Calendar = .current) -> DateInterval {
-        guard var end = anchor else { return DateInterval(start: now.addingTimeInterval(-30 * 86_400), end: now) }
-        for _ in 0..<600 where end <= now {
-            guard let next = calendar.date(byAdding: .month, value: 1, to: end) else { break }
-            end = next
-        }
-        for _ in 0..<600 {
-            guard let previous = calendar.date(byAdding: .month, value: -1, to: end), previous > now else { break }
-            end = previous
-        }
-        let start = calendar.date(byAdding: .month, value: -1, to: end) ?? end.addingTimeInterval(-30 * 86_400)
-        guard end > now, start <= now else { return DateInterval(start: now.addingTimeInterval(-30 * 86_400), end: now) }
-        return DateInterval(start: start, end: end)
+        let lastMonth = DateInterval(start: now.addingTimeInterval(-30 * 86_400), end: now)
+        guard let anchor = anchor else { return lastMonth }
+        func month(_ offset: Int) -> Date { calendar.date(byAdding: .month, value: offset, to: anchor) ?? anchor }
+        var offset = calendar.dateComponents([.month], from: anchor, to: now).month ?? 0
+        for _ in 0..<3 where month(offset) > now { offset -= 1 }
+        for _ in 0..<3 where month(offset + 1) <= now { offset += 1 }
+        let start = month(offset), end = month(offset + 1)
+        return start <= now && end > now ? DateInterval(start: start, end: end) : lastMonth
     }
 
     /// Percentage points consumed between readings inside `range`: rises

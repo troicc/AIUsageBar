@@ -179,4 +179,32 @@ _ = store.record(snapshot: mixedKeys, supplementalJSON: """
 """, now: now)
 require(store.accounts().contains(where: { $0.providerID == "claude" }), "mixed-key payload was not recorded")
 
+// One log filed under two accounts counts once over all accounts.
+func ledger(_ name: String) -> LocalTokenHistoryStore {
+    LocalTokenHistoryStore(storageDirectory: directory.appendingPathComponent(name), calendar: calendar)
+}
+func codex(_ days: [(String, Int)], partial: Bool = false) -> String {
+    let rows = days.map { #"{"date":"\#($0.0)","totalTokens":\#($0.1),"inputTokens":\#($0.1),"modelsUsed":["gpt-6-sol"]}"# }.joined(separator: ",")
+    return #"{"provider":"codex","scanIsPartial":\#(partial),"daily":[\#(rows)]}"#
+}
+let shared = ledger("shared-log")
+let days = codex([("2026-08-28", 600), ("2026-08-29", 400)])
+for account in ["one@example.com", "two@example.com"] {
+    _ = shared.record(snapshot: snapshot(provider: "codex", account: account, rawJSON: "{}"), supplementalJSON: days, now: now)
+}
+require(shared.accounts().count == 2, "both accounts keep their history")
+require(shared.report(accountID: nil, range: .week, now: now).totalTokens == 1000, "one log was counted once per account")
+require(shared.accounts().allSatisfy { shared.report(accountID: $0.id, range: .week, now: now).totalTokens == 1000 }, "an account lost its days")
+let exported = shared.exportCSV(accountID: nil, range: .week, now: now).split(separator: "\n").count - 1
+require(exported == 2, "the visible export repeats days: \(exported)")
+
+// A scan that could not read everything adds to a day but never takes from it.
+let partly = ledger("partial-scan")
+let person = snapshot(provider: "codex", account: "one@example.com", rawJSON: "{}")
+_ = partly.record(snapshot: person, supplementalJSON: days, now: now)
+_ = partly.record(snapshot: person, supplementalJSON: codex([("2026-08-28", 10), ("2026-08-29", 500)], partial: true), now: now)
+require(partly.report(accountID: nil, range: .week, now: now).totalTokens == 1100, "a partial scan replaced a fuller day")
+_ = partly.record(snapshot: person, supplementalJSON: codex([("2026-08-28", 550), ("2026-08-29", 500)]), now: now)
+require(partly.report(accountID: nil, range: .week, now: now).totalTokens == 1050, "a complete scan may correct a day downward")
+
 print("Local token history regression tests passed.")

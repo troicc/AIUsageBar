@@ -91,15 +91,26 @@ actor ClaudeAccountUsageClient {
     /// The subscription start rarely changes; the profile is read once a day.
     private let profileLifetime: TimeInterval = 24 * 3600
     private var cached: (fetchedAt: Date, usage: ClaudeAccountUsage?)?
+    /// Whose usage is cached, and when it was last asked for, answered or not.
+    private var account: String?
+    private var lastAttempt: Date?
     private var profile: (fetchedAt: Date, startedAt: Date?)?
     private var accessDenied = false
 
-    func usage(now: Date = Date()) async -> ClaudeAccountUsage? {
-        if let cached = cached, now.timeIntervalSince(cached.fetchedAt) < cacheLifetime {
-            return cached.usage
+    /// The usage of `account`, the one Claude Code is signed in to now.
+    func usage(account: String?, now: Date = Date()) async -> ClaudeAccountUsage? {
+        if account != self.account {
+            // Another account signed in: nothing kept for the last one is its.
+            self.account = account
+            cached = nil
+            profile = nil
+            lastAttempt = nil
         }
+        // Failures count too: a refused or offline request is not repeated on every look.
+        if let lastAttempt = lastAttempt, now.timeIntervalSince(lastAttempt) < cacheLifetime { return cached?.usage }
+        lastAttempt = now
         guard !accessDenied, let token = readAccessToken(now: now),
-              let data = await get(Self.endpoint, token: token) else { return cached?.usage }
+              let data = await get(Self.endpoint, token: token), account == self.account else { return cached?.usage }
         var usage = ClaudeAccountUsage.parse(data)
         if profile.map({ now.timeIntervalSince($0.fetchedAt) >= profileLifetime }) ?? true,
            let data = await get(Self.profileEndpoint, token: token)

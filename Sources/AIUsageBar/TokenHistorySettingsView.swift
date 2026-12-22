@@ -54,6 +54,8 @@ struct TokenHistorySettingsView: View {
                 .accessibilityLabel(Text(L("Range")))
             }
 
+            // Worked out once per redraw: it reads the whole ledger.
+            let report = self.report
             if report.recordCount == 0 {
                 TokenHistoryEmptyState()
             } else {

@@ -120,6 +120,8 @@ final class ProviderActivityStore {
         var usedPercent: Double?
         var highWater: Double?
         var resetsAt: Date?
+        /// Which window the last reading was of.
+        var slot: String?
         var balance: Double?
         var steps: [Step] = []
     }
@@ -154,7 +156,13 @@ final class ProviderActivityStore {
         if snapshot.error == nil {
             if let window = snapshot.headlineQuotaWindow, let used = window.usedPercent,
                used.isFinite, (0...100).contains(used) {
-                let rise = Self.rise(account: account, used: used, resetsAt: window.resetsAt)
+                // The headline moves to another window when the fullest one
+                // resets; what that one already had used is no new use.
+                let slot = snapshot.headlineSlot
+                let isOther = account.slot != nil && slot != account.slot
+                let rise: (points: Double, highWater: Double) = isOther ? (0, used) : Self.rise(account: account, used: used, resetsAt: window.resetsAt)
+                if account.slot != slot { changed = true }
+                account.slot = slot
                 if rise.points > 0.01 { account.steps.append(Step(timestamp: now, points: rise.points)) }
                 account.highWater = rise.highWater
                 if account.usedPercent != used || account.resetsAt != window.resetsAt { changed = true }

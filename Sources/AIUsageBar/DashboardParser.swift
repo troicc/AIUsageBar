@@ -282,8 +282,9 @@ enum DashboardParser {
         }
 
         let updated = snapshot.usage?.updatedAt ?? snapshot.credits?.updatedAt
-        let updatedText = updated.map(relativeDate) ?? L("Updated just now")
         let error = normalizedError(snapshot)
+        // With no reading there is no time to give, and "just now" would be wrong beside an error.
+        let updatedText = error == nil ? L("Updated just now") : L("Not updated")
 
         return ProviderDashboard(
             id: snapshot.provider,
@@ -301,6 +302,7 @@ enum DashboardParser {
             serviceStatus: snapshot.status,
             dashboardURL: ProviderCatalog.dashboardURL(for: snapshot.provider),
             statusURL: snapshot.status?.url ?? ProviderCatalog.statusURL(for: snapshot.provider),
+            updatedAt: updated,
             topModel10Days: costPayload != nil ? costPayload?.topModel(dayCount: 10) : localTokenHistory?.topModel10Days,
             topModelToday: costPayload != nil ? costPayload?.topModel(dayCount: 1) : localTokenHistory?.topModelToday,
             planLabel: snapshot.planDisplayName,
@@ -772,16 +774,6 @@ enum DashboardParser {
         FlexibleDate.label(date, style: .day)
     }
 
-    private static func relativeDate(_ date: Date) -> String {
-        let interval = abs(date.timeIntervalSinceNow)
-        if interval < 60 { return L("Updated just now") }
-        let formatter = DateComponentsFormatter()
-        formatter.unitsStyle = .abbreviated
-        formatter.maximumUnitCount = 1
-        formatter.allowedUnits = interval >= 3600 ? [.hour] : [.minute]
-        return formatter.string(from: interval).map { L("Updated %@ ago", $0) } ?? L("Updated recently")
-    }
-
     private static func mergedQuotaLanes(
         snapshot: ProviderSnapshot,
         roots: [Any],
@@ -878,6 +870,8 @@ enum DashboardParser {
                 if let id = dictionary["id"] as? String,
                    let title = dictionary["title"] as? String,
                    let window = dictionary["window"] as? [String: Any] {
+                    // The engine fills in a figure for a window whose use it does not know.
+                    if (dictionary["usageKnown"] as? Bool) == false { return }
                     if let data = try? JSONSerialization.data(withJSONObject: window),
                        let rate = try? JSONCoding.decoder.decode(RateWindow.self, from: data),
                        let used = rate.usedPercent, used.isFinite {

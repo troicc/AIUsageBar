@@ -94,6 +94,16 @@ enum DS {
     }
 }
 
+extension ProviderDashboard {
+    /// How old the reading is, as of `now`: worked out whenever it is shown,
+    /// since a panel can open long after the reading was parsed.
+    func freshness(now: Date = Date()) -> String {
+        guard let updatedAt = updatedAt else { return updatedText }
+        guard let age = DS.countdown(to: now, now: updatedAt), now.timeIntervalSince(updatedAt) >= 60 else { return L("Updated just now") }
+        return L("Updated %@ ago", age)
+    }
+}
+
 // MARK: - Surfaces
 
 /// A quiet, native-feeling card: translucent fill plus a hairline border.

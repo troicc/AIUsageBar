@@ -31,6 +31,9 @@ final class SettingsWindowController: NSWindowController {
 
     required init?(coder: NSCoder) { nil }
 
+    /// On screen or in the Dock, with a page the user chose.
+    var isOpen: Bool { window.map { $0.isVisible || $0.isMiniaturized } ?? false }
+
     func show(
         selectedProviderID: String? = nil,
         selectedTab: SettingsStore.Tab? = nil

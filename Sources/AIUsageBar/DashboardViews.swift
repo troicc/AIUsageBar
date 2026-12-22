@@ -13,6 +13,7 @@ struct LiveProviderDetailPopoverView: View {
                 ProviderDetailPopoverView(
                     dashboard: store.dashboard(for: snapshot),
                     isRefreshing: store.isRefreshing,
+                    refreshError: store.lastError,
                     refresh: { Task { await store.refresh() } },
                     openDashboard: { store.openDashboardURL() },
                     openStatus: { store.openStatusURL() },
@@ -40,6 +41,8 @@ struct LiveProviderDetailPopoverView: View {
 struct ProviderDetailPopoverView: View {
     let dashboard: ProviderDashboard
     let isRefreshing: Bool
+    /// Why the last refresh of all providers failed, if it did.
+    var refreshError: String? = nil
     let refresh: () -> Void
     let openDashboard: () -> Void
     let openStatus: () -> Void
@@ -96,6 +99,19 @@ struct ProviderDetailPopoverView: View {
         .onChange(of: fittedHeight) { onHeight?($0) }
     }
 
+    @State private var insights = QuotaInsightsCache()
+
+    /// The forecast behind the trend below, for the shared 5-hour and weekly
+    /// limits, so the bar and the chart never tell two stories. Limits of one
+    /// model, and other providers, go by the window's average pace.
+    private func pace(of lane: DashboardQuotaLane) -> QuotaPace? {
+        guard dashboard.id == "claude", !lane.id.hasPrefix("scoped-"), let minutes = lane.windowMinutes,
+              let known = insights.insights(history: dashboard.claudeQuotaHistory, now: Date(), meter: dashboard.quotaMeter),
+              let pace = minutes == 300 ? known.fiveHourPace : minutes == 10_080 ? known.weeklyPace : nil,
+              abs(pace.usedPercent - lane.usedPercent) < 1 else { return nil }
+        return pace
+    }
+
     // MARK: Header
 
     private var account: String? {
@@ -135,7 +151,7 @@ struct ProviderDetailPopoverView: View {
                             .help(account)
                         Text(" · ")
                     }
-                    Text(dashboard.updatedText)
+                    Text(dashboard.freshness())
                         .lineLimit(1)
                         .fixedSize()
                 }
@@ -182,6 +198,9 @@ struct ProviderDetailPopoverView: View {
         if let error = dashboard.errorMessage {
             notice(symbol: "exclamationmark.triangle.fill", tint: Color(nsColor: .systemRed),
                    title: error, detail: nil)
+        } else if let error = refreshError, !isRefreshing {
+            notice(symbol: "arrow.clockwise.circle", tint: Color(nsColor: .systemOrange),
+                   title: L("Refresh failed — showing saved data"), detail: error)
         }
     }
 
@@ -241,10 +260,12 @@ struct ProviderDetailPopoverView: View {
                     ? ClaudeQuotaCoverageView.note(for: dashboard)
                     : dashboard.id == "antigravity"
                     ? L("Subscription quota shared across Antigravity on all devices. Token and cost figures below read local conversation databases on this Mac only.")
-                    : nil)
+                    : nil) {
+                if let promotion = dashboard.quotaMeter.promotion(at: Date()) { QuotaPromotionChip(promotion: promotion) }
+            }
             VStack(spacing: 16) {
                 ForEach(dashboard.quotas) { lane in
-                    ProviderDetailQuotaRow(lane: lane, color: tint)
+                    ProviderDetailQuotaRow(lane: lane, color: tint, pace: pace(of: lane))
                 }
             }
         } else if dashboard.id == "claude" {
@@ -339,6 +360,20 @@ struct ProviderDetailSectionTitle: View {
 struct ProviderDetailQuotaRow: View {
     let lane: DashboardQuotaLane
     let color: Color
+    /// The window's own forecast, where its history is kept.
+    var pace: QuotaPace? = nil
+
+    /// Left at the reset, and what an even pace would have left by now.
+    private var ahead: (leftAtReset: Double, evenLeft: Double)? {
+        guard let pace = pace else { return lane.outlook() }
+        guard pace.isMeasured, !pace.isExhausted else { return nil }
+        return (100 - pace.projectedAtReset(now: Date()), 100 - pace.evenPercent)
+    }
+
+    private var paceText: String? {
+        guard let pace = pace, pace.isMeasured, !pace.isExhausted else { return lane.paceDescription() }
+        return QuotaTrendHero.paceText(pace)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
@@ -361,7 +396,7 @@ struct ProviderDetailQuotaRow: View {
             }
             bar
             let details = [lane.resetsAt.flatMap { DS.countdown(to: $0) }.map { L("Resets in %@", $0) } ?? lane.resetText,
-                           lane.paceDescription()].compactMap { $0 }
+                           paceText].compactMap { $0 }
             if !details.isEmpty {
                 Text(details.joined(separator: " · "))
                     .font(.system(size: 10))
@@ -372,19 +407,32 @@ struct ProviderDetailQuotaRow: View {
         .accessibilityValue(Text(L("%.0f percent used", lane.usedPercent)))
     }
 
-    /// In the provider's color; red only when almost nothing is left.
+    /// What is left, in the provider's color (red only when almost nothing
+    /// is), with the part the pace so far will use before the reset in a
+    /// lighter shade, and a tick where an even pace would stand now.
     private var bar: some View {
-        let low = lane.remainingPercent < 15
+        let tint = lane.remainingPercent < 15 ? Color(nsColor: .systemRed) : color
+        let ahead = self.ahead
         return GeometryReader { geometry in
+            let width = geometry.size.width
+            let left = max(4, width * CGFloat(max(0, min(100, lane.remainingPercent)) / 100))
             ZStack(alignment: .leading) {
-                Capsule().fill(Color.primary.opacity(0.08))
-                Capsule()
-                    .fill(low ? Color(nsColor: .systemRed) : color)
-                    .frame(width: max(4, geometry.size.width * CGFloat(max(0, min(100, lane.remainingPercent)) / 100)))
+                Capsule().fill(Color.primary.opacity(0.08)).frame(height: 4)
+                Capsule().fill(tint.opacity(ahead == nil ? 1 : 0.38)).frame(width: left, height: 4)
                     .opacity(lane.remainingPercent <= 0 ? 0 : 1)
+                if let ahead = ahead {
+                    if ahead.leftAtReset >= 1 {
+                        Capsule().fill(tint).frame(width: min(left, max(4, width * CGFloat(ahead.leftAtReset / 100))), height: 4)
+                    }
+                    RoundedRectangle(cornerRadius: 0.75).fill(Color.primary.opacity(0.45)).frame(width: 1.5, height: 8)
+                        .offset(x: width * CGFloat(ahead.evenLeft / 100) - 0.75)
+                }
             }
+            .frame(height: 8)
         }
-        .frame(height: 4)
+        .frame(height: 8)
+        .help(ahead.map { L("Expected to leave %@%% at the reset (solid). The tick marks an even pace.",
+                            String(format: "%.0f", $0.leftAtReset)) } ?? "")
         .accessibilityHidden(true)
     }
 }

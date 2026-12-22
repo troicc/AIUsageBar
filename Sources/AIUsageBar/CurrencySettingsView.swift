@@ -28,7 +28,7 @@ struct CurrencySettingsView: View {
                 SettingsRow(
                     title: rateTitle,
                     subtitle: currency.checkedAt.map {
-                        L("Last checked: %@", $0.formatted(date: .abbreviated, time: .shortened))
+                        L("Last checked: %@", DS.moment($0))
                     },
                     symbol: "arrow.left.arrow.right",
                     symbolColor: Color(nsColor: .systemTeal))

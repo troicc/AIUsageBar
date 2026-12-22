@@ -130,8 +130,8 @@ final class CurrencySettingsStore: ObservableObject {
             NotificationCenter.default.post(name: .currencyDisplayChanged, object: nil)
         } catch {
             self.error = quote == nil
-                ? "Rate unavailable. Amounts remain in their original currency."
-                : "Could not refresh. Using the saved rate dated \(quote!.date)."
+                ? L("Rate unavailable. Amounts remain in their original currency.")
+                : L("Could not refresh. Using the saved rate dated %@.", quote!.date)
         }
     }
 }

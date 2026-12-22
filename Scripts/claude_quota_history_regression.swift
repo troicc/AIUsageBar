@@ -111,6 +111,13 @@ struct ClaudeQuotaHistoryRegression {
             precondition(ClaudeQuotaSeries.billingCycle(now: today, anchor: day(anchor), calendar: utc)
                 == DateInterval(start: day("2026-09-14"), end: day("2026-10-14")), "cycle from \(anchor)")
         }
+        // From the 31st: each month's last day, never drifting to the 28th.
+        func at(_ year: Int, _ month: Int, _ day: Int) -> Date { utc.date(from: DateComponents(year: year, month: month, day: day))! }
+        for (now, from, to) in [(at(2027, 2, 10), at(2027, 1, 31), at(2027, 2, 28)), (at(2027, 3, 29), at(2027, 2, 28), at(2027, 3, 31)),
+                                (at(2027, 4, 30), at(2027, 4, 30), at(2027, 5, 31)), (at(2026, 11, 15), at(2026, 10, 31), at(2026, 11, 30))] {
+            precondition(ClaudeQuotaSeries.billingCycle(now: now, anchor: at(2027, 1, 31), calendar: utc) == DateInterval(start: from, end: to),
+                         "a subscription on the 31st, as of \(now)")
+        }
         precondition(ClaudeQuotaSeries.billingCycle(now: today, anchor: nil, calendar: utc)
             == DateInterval(start: today.addingTimeInterval(-30 * 86400), end: today), "no subscription date: last 30 days")
         let yearLater = reloaded.record(snapshot: second, now: start.addingTimeInterval(400 * 86400))

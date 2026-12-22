@@ -75,7 +75,8 @@ extension ProviderDashboard {
 extension ProviderDashboard {
     /// The current subscription month, when a subscription date is known.
     func billingCycle(manual: String, now: Date = Date()) -> DateInterval? {
-        guard let anchor = subscriptionTiming(manual: manual, now: now)?.date else { return nil }
+        guard let timing = subscriptionTiming(manual: manual, now: now) else { return nil }
+        let anchor = timing.anchor ?? timing.date
         let cycle = ClaudeQuotaSeries.billingCycle(now: now, anchor: anchor)
         return cycle.end > now ? cycle : nil
     }
@@ -116,6 +117,16 @@ struct DashboardQuotaLane: Identifiable, Hashable {
 
     var remainingPercent: Double { max(0, 100 - usedPercent) }
 
+    /// What the average pace of the window so far leaves at its reset, and what
+    /// an even pace would have left by now. Nil early in the window, when an
+    /// average says little, and for a window that is used up.
+    func outlook(now: Date = Date()) -> (leftAtReset: Double, evenLeft: Double)? {
+        guard let resetsAt = resetsAt, let minutes = windowMinutes, minutes > 0, resetsAt > now, usedPercent < 100 else { return nil }
+        let elapsed = 1 - resetsAt.timeIntervalSince(now) / (minutes * 60)
+        guard elapsed > 0.05, elapsed < 1 else { return nil }
+        return (max(0, 100 - usedPercent / elapsed), (1 - elapsed) * 100)
+    }
+
     /// Mirrors the useful part of upstream's pace display without relying on
     /// newer macOS-only APIs. A window is on pace when consumption is no faster
     /// than elapsed time; otherwise an estimated run-out is shown when possible.
@@ -149,11 +160,7 @@ struct DashboardQuotaLane: Identifiable, Hashable {
     }
 
     private static func compactDuration(_ interval: TimeInterval) -> String {
-        let formatter = DateComponentsFormatter()
-        formatter.unitsStyle = .abbreviated
-        formatter.allowedUnits = interval >= 86_400 ? [.day, .hour] : [.hour, .minute]
-        formatter.maximumUnitCount = 2
-        return formatter.string(from: max(60, interval)) ?? L("soon")
+        L10n.duration(max(60, interval), units: interval >= 86_400 ? [.day, .hour] : [.hour, .minute]) ?? L("soon")
     }
 }
 
@@ -203,6 +210,8 @@ struct ProviderDashboard: Identifiable, Hashable {
     let serviceStatus: ProviderStatus?
     let dashboardURL: URL?
     let statusURL: URL?
+    /// When the engine took the reading; nil when it could not.
+    var updatedAt: Date? = nil
     var topModel10Days: String? = nil
     var topModelToday: String? = nil
     var planLabel: String? = nil
@@ -220,6 +229,8 @@ struct ProviderDashboard: Identifiable, Hashable {
     var claudeQuotaHistory: [ClaudeQuotaSeries] = []
     /// Grouped quota trend series for providers with multiple independent pools (such as Antigravity's Gemini and Claude/GPT pools).
     var quotaTrendPools: [QuotaTrendPool] = []
+    /// How much use the limits hold, measured against local costs (Claude).
+    var quotaAllowance: QuotaAllowance? = nil
     var claudeQuotaHistoryNotice: String? = nil
     /// Official per-product share of this week's usage, when available.
     var claudeProductBreakdown: ClaudeProductBreakdown? = nil
@@ -234,6 +245,9 @@ struct ProviderDashboard: Identifiable, Hashable {
         }
         return []
     }
+
+    /// How usage counts toward this account's limits over time.
+    var quotaMeter: QuotaMeter { id == "claude" ? .claude(history: claudeQuotaHistory) : .plain }
 
     var quotaSectionTitle: String { hasClaudeSharedQuota ? L("Subscription quota · all devices") : L("Quotas") }
     var summarySectionTitle: String { (id == "claude" || id == "antigravity") ? L("Local usage") : L("Summary") }

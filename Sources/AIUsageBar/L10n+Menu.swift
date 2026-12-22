@@ -88,7 +88,16 @@ extension L10nTable {
         "Base URL": "基础 URL",
         "Workspace ID": "工作区 ID",
 
+        // Edit menu
+        "Undo": "撤销",
+        "Redo": "重做",
+        "Cut": "剪切",
+        "Copy": "拷贝",
+        "Paste": "粘贴",
+        "Select All": "全选",
+
         // Dashboard notices
+        "Not updated": "未更新",
         "Account identity unavailable. History starts after this account can be identified.":
             "无法识别账号身份。识别此账号后才开始记录历史。",
     ]

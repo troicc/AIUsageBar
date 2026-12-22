@@ -32,10 +32,11 @@ actor CLIClient {
 
     private let executableURL: URL
     private let configStore: ProviderConfigStore
-    /// `claude auth status` spawns a Node process; the account it reports
-    /// rarely changes, so reuse the answer for a while.
+    /// `claude auth status` spawns a Node process, so refreshes close together
+    /// share the answer. Not for longer: until it is asked again, the readings
+    /// of an account just signed in to are filed under the one before.
     private var claudeIdentityCache: (fetchedAt: Date, stdout: String)?
-    private static let claudeIdentityTTL: TimeInterval = 10 * 60
+    private static let claudeIdentityTTL: TimeInterval = 60
     /// `agy` status-line / login status identity probe cache.
     private var antigravityIdentityCache: (fetchedAt: Date, status: AntigravityCLIAccountStatus?)?
     private static let antigravityIdentityCompleteTTL: TimeInterval = 30 * 60

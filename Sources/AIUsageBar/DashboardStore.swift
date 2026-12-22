@@ -412,7 +412,6 @@ final class DashboardStore: ObservableObject {
     private struct AllowanceKey: Equatable {
         let account: String?
         let costs: [DailyModelCost]
-        let promotion: QuotaPromotion?
     }
     private var measuredAllowance: (key: AllowanceKey, value: QuotaAllowance?)?
 
@@ -421,12 +420,10 @@ final class DashboardStore: ObservableObject {
     /// in between the newest use would look as if it had no cost.
     private func allowance(of dashboard: ProviderDashboard, snapshot: ProviderSnapshot) -> QuotaAllowance? {
         guard let fiveHour = dashboard.claudeQuotaHistory.first(where: { $0.id == "five-hour" }) else { return nil }
-        let now = Date(), meter = dashboard.quotaMeter
-        let key = AllowanceKey(account: snapshot.claudeQuotaAccountKey, costs: tokenHistoryStore.dailyModelCosts(for: snapshot),
-                               promotion: meter.promotion(at: now))
+        let key = AllowanceKey(account: snapshot.claudeQuotaAccountKey, costs: tokenHistoryStore.dailyModelCosts(for: snapshot))
         if let kept = measuredAllowance, kept.key == key, kept.value != nil { return kept.value }
         let value = QuotaAllowance.make(costs: key.costs, fiveHour: fiveHour,
-                                        weekly: dashboard.claudeQuotaHistory.first { $0.id == "weekly" }, meter: meter, now: now)
+                                        weekly: dashboard.claudeQuotaHistory.first { $0.id == "weekly" })
         measuredAllowance = (key, value)
         return value
     }

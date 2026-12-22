@@ -1,50 +1,24 @@
 import Foundation
 
-/// A stretch in which the provider counts usage at another rate toward the
-/// limits. The percentages keep their scale, so nothing in a reading shows it.
-struct QuotaPromotion: Hashable, Identifiable {
-    let id: String
+/// A stretch in which the quota was measured to go further, or less far, than
+/// usual: see `QuotaAllowance`. Found from the readings alone; nothing a
+/// provider announces enters here or anywhere else in the statistics.
+struct QuotaLevel: Hashable {
+    /// From the first day at this level to the first one after it.
     let interval: DateInterval
-    /// How many times further the quota goes: at 2, use counts half.
-    let multiplier: Double
-    let source: URL
-
-    /// 21 December 2026, 11:00 PT to 3 January 2027, 16:00 PT, for Pro, Max,
-    /// Ultra and Team accounts created before it began. Anthropic may end it early.
-    static let claudeHoliday2026 = QuotaPromotion(
-        id: "claude-holiday-2026",
-        interval: DateInterval(start: Date(timeIntervalSince1970: 1_797_879_600), end: Date(timeIntervalSince1970: 1_799_020_800)),
-        multiplier: 2,
-        source: URL(string: "https://support.claude.com/en/articles/19096155-holiday-2026-usage-promotion")!)
+    /// 2 where a point of quota covered twice the usual use.
+    let reach: Double
 }
 
-/// How usage counts toward the limits over time. Readings from inside and
-/// outside a promotion compare only as work: points times the multiplier.
+/// What a point of quota was worth over time. Readings from different levels
+/// compare only as work: points times the reach measured then.
 struct QuotaMeter: Hashable {
-    var promotions: [QuotaPromotion] = []
+    var levels: [QuotaLevel] = []
 
     static let plain = QuotaMeter()
 
-    /// The offers that apply to a Claude account with this history. An account
-    /// already recorded when an offer began existed before it.
-    static func claude(history: [ClaudeQuotaSeries],
-                       offers: [QuotaPromotion] = [.claudeHoliday2026]) -> QuotaMeter
-    {
-        guard let first = history.compactMap({ $0.samples.first?.timestamp }).min() else { return .plain }
-        return QuotaMeter(promotions: offers.filter { first < $0.interval.start })
-    }
-
-    func promotion(at date: Date) -> QuotaPromotion? {
-        promotions.first { $0.interval.start <= date && date < $0.interval.end }
-    }
-
-    func multiplier(at date: Date) -> Double { promotion(at: date)?.multiplier ?? 1 }
-
-    /// Whether the rate changes inside `interval`.
-    func changes(in interval: DateInterval) -> Bool {
-        promotions.contains { promotion in
-            [promotion.interval.start, promotion.interval.end].contains { $0 > interval.start && $0 < interval.end }
-        }
+    func multiplier(at date: Date) -> Double {
+        levels.last { $0.interval.start <= date && date < $0.interval.end }?.reach ?? 1
     }
 }
 
@@ -244,7 +218,7 @@ enum QuotaForecaster {
     /// The rest of a weekly window. Each course goes through the days ahead by
     /// repeating past days, hour for hour: recent ones, and ones that followed
     /// a day like the last, more often. Days on which the quota had run out count only while it
-    /// lasted, and what a promotion made cheaper is priced for the hour it falls in.
+    /// lasted, and days when the quota was measured to go further are put on today's level.
     static func weekly(history: [ClaudeQuotaSeries], now: Date, meter: QuotaMeter = .plain,
                        calendar: Calendar = .current) -> (outlook: QuotaOutlook, rhythm: QuotaUsageRhythm)?
     {

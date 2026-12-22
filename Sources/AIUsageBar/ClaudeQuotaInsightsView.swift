@@ -382,8 +382,6 @@ struct QuotaOutlookNote: View {
     let pace: QuotaPace
     let isWeekly: Bool
     let now: Date
-    /// An offer that ends before the reset, after which use counts in full again.
-    var ending: QuotaPromotion? = nil
 
     var body: some View {
         if let outlook = pace.outlook, !pace.isExhausted {
@@ -392,10 +390,6 @@ struct QuotaOutlookNote: View {
                 if let today = outlook.todayShare, isWeekly, today > 0.005 {
                     marked(L("Up to **%@%%** more today keeps the week on course.",
                              InsightFormat.percent(max(1, (100 - pace.usedPercent) * today))))
-                }
-                if let ending = ending {
-                    marked(L("The %@× offer ends %@; from then on use counts in full, as the forecast expects.",
-                             InsightFormat.multiple(ending.multiplier), InsightFormat.moment(ending.interval.end)))
                 }
             }
             .font(.system(size: 10.5).monospacedDigit())
@@ -759,8 +753,6 @@ struct QuotaTrendHero: View {
     let now: Date
     /// Off when the remaining share is already shown just above.
     var showsRemaining = true
-    /// An offer that ends before the reset.
-    var ending: QuotaPromotion? = nil
     var brand: Color = QuotaInsightStyle.brand
 
     private var remaining: Double { max(0, 100 - last.usedPercent) }
@@ -770,7 +762,7 @@ struct QuotaTrendHero: View {
             if showsRemaining { headline } else { figures }
             if let pace = pace, pace.isMeasured, !pace.isExhausted {
                 gauge(pace)
-                QuotaOutlookNote(pace: pace, isWeekly: isWeekly, now: now, ending: ending)
+                QuotaOutlookNote(pace: pace, isWeekly: isWeekly, now: now)
             }
         }
     }
@@ -1101,8 +1093,7 @@ struct ClaudeUsageInsightsCard: View {
             return Tile(id: "change", symbol: "arrow.left.arrow.right", tint: .secondary, label: label,
                         value: "—", detail: L("Compared once this week has 12 hours of readings."))
         }
-        let detail = dashboard.quotaMeter.promotion(at: now) == nil ? L("Weekly quota used per hour.")
-            : L("Use per hour, with the running offer taken into account.")
+        let detail = L("Weekly quota used per hour.")
         if abs(change) < 0.1 {
             return Tile(id: "change", symbol: "equal", tint: QuotaInsightStyle.calm, label: label,
                         value: L("About the same"), detail: detail)

@@ -37,7 +37,7 @@ A native menu-bar app for macOS 12 Monterey and later, powered by the full Codex
 - **Hover anywhere** for a blue dot snapped to the real reading, with the usage and when it was read.
 - **Swipe, drag or step** back through history that is **kept forever** (about 15 KB a day). The strip under the curve marks exactly when readings were recorded.
 - **A forecast that shows its confidence:** hundreds of possible courses built from your own last weeks, drawn as a range, with the chance of lasting to the reset. Hover over the future to see what is expected by then.
-- **How much the quota really holds:** measured by the API-equivalent cost of Claude Code on this Mac, so a doubled limit, a smaller one or a hungrier model shows, where the percentages alone say nothing.
+- **How much the quota really holds:** measured by the API-equivalent cost of Claude Code on this Mac, so a doubled limit, a smaller one or a hungrier model shows, where the percentages alone say nothing. It uses your own readings only, never what a provider announces.
 - **Where the quota went:** Claude's official per-product breakdown (Claude Code, Cowork, chats) when your account reports it, or an estimate of Claude Code versus web and other devices from local activity.
 
 ### Details for one provider, or all of them

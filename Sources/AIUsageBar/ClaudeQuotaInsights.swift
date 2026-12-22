@@ -261,7 +261,7 @@ struct ClaudeQuotaInsights: Hashable {
             scale: weekly.map { scaleTrend(fiveHour: fiveHour, weekly: $0, calendar: calendar) }
                 ?? QuotaScaleTrend(points: [], current: nil, shift: nil),
             habits: habits(fiveHour: fiveHour, now: now, calendar: calendar),
-            paceChange: weekly.flatMap { paceChange(weekly: $0, now: now, meter: meter) })
+            paceChange: weekly.flatMap { paceChange(weekly: $0, now: now) })
     }
 
     /// The weekly window's pace, its forecast following the usual rhythm of
@@ -398,8 +398,7 @@ struct ClaudeQuotaInsights: Hashable {
 
     /// Points per hour in this weekly window so far, against the previous
     /// window up to when it was used up (or its end).
-    /// Compared as work, so an offer that makes use count half in one of them is not taken for a slower pace.
-    static func paceChange(weekly: ClaudeQuotaSeries, now: Date, meter: QuotaMeter = .plain) -> Double? {
+    static func paceChange(weekly: ClaudeQuotaSeries, now: Date) -> Double? {
         let cycles = weekly.cycles()
         guard cycles.count >= 2, let current = cycles.last, current.interval.end > now else { return nil }
         let previous = cycles[cycles.count - 2]
@@ -407,12 +406,8 @@ struct ClaudeQuotaInsights: Hashable {
         let previousEnd = previous.exhausted.first?.start ?? previous.interval.end
         let previousSpan = DateInterval(start: previous.interval.start, end: max(previous.interval.start, previousEnd))
         guard currentSpan.duration >= 12 * 3600, previousSpan.duration >= 12 * 3600 else { return nil }
-        func work(in span: DateInterval) -> Double {
-            weekly.within(span).consumptionSteps(since: span.start).filter { $0.timestamp <= span.end }
-                .reduce(0) { $0 + $1.points * meter.multiplier(at: $1.timestamp) }
-        }
-        let currentRate = work(in: currentSpan) / currentSpan.duration
-        let previousRate = work(in: previousSpan) / previousSpan.duration
+        let currentRate = weekly.consumedPoints(in: currentSpan) / currentSpan.duration
+        let previousRate = weekly.consumedPoints(in: previousSpan) / previousSpan.duration
         guard previousRate > 0, currentRate > 0 else { return nil }
         return currentRate / previousRate - 1
     }

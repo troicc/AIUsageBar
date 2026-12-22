@@ -1,7 +1,8 @@
 import Foundation
 
-/// The forecast's range and chance, offers that change how use counts, and
-/// the measured size of the limits, on made-up histories with known answers.
+/// The forecast's range and chance, and the measured size of the limits, on
+/// made-up histories with known answers. Built without the view that shows a
+/// provider's announcements, so none can take part in either.
 @main
 struct QuotaForecastRegression {
     static let utc: Calendar = {
@@ -78,23 +79,15 @@ struct QuotaForecastRegression {
         precondition(inWindow.outlook != nil && inWindow.outlook!.points.last!.high <= 100, "5-hour range")
         print("PASS | Quota forecast: range, chance, run-out, quiet nights, closed days and fallback")
 
-        // An offer at 2x: the same work shows as half the points.
-        let begins = day0.addingTimeInterval(21 * 86_400), ends = day0.addingTimeInterval(26 * 86_400)
-        let offer = QuotaPromotion(id: "test", interval: DateInterval(start: begins, end: ends), multiplier: 2, source: URL(string: "https://example.com")!)
-        let halved = history(days: 23.5, perDay: { _ in 10 }) { $0 > begins ? 0.5 : 1 }
-        let meter = QuotaMeter.claude(history: halved, offers: [offer])
-        precondition(meter.multiplier(at: now) == 2 && meter.multiplier(at: ends) == 1 && meter.promotion(at: begins) == offer, "offer bounds")
-        precondition(QuotaMeter.claude(history: halved.map { ClaudeQuotaSeries(id: $0.id, title: $0.title, samples: $0.samples.filter { $0.timestamp > begins }) },
-                                       offers: [offer]) == .plain, "an account first seen during the offer may be too new for it")
+        // Measured to go twice as far since the 21st day: days before it are
+        // put on that level, so 10 points of them count as 5 ahead.
+        let began = day0.addingTimeInterval(21 * 86_400)
+        let halved = history(days: 23.5, perDay: { _ in 10 }) { $0 > began ? 0.5 : 1 }
+        let meter = QuotaMeter(levels: [QuotaLevel(interval: DateInterval(start: began, end: .distantFuture), reach: 2)])
+        precondition(meter.multiplier(at: now) == 2 && meter.multiplier(at: began.addingTimeInterval(-1)) == 1, "a level's bounds")
         let ahead = ClaudeQuotaInsights.weeklyPace(history: halved, now: now, calendar: utc, meter: meter)!.outlook!
-        // 12.5 by now, 2.5 days at 5 a day until it ends, then 2 days at 10.
-        precondition(abs(ahead.points.last!.median - (12.5 + 12.5 + 20)) < 6, "use counts in full once the offer ends: \(ahead.points.last!.median)")
-        let slower = ClaudeQuotaInsights.paceChange(weekly: halved[1], now: now)!
-        let same = ClaudeQuotaInsights.paceChange(weekly: halved[1], now: now, meter: meter)!
-        precondition(slower < -0.35 && abs(same) < abs(slower) / 2, "as work, the pace barely changed: \(slower) \(same)")
-        let holiday = QuotaPromotion.claudeHoliday2026.interval
-        precondition(ISO8601DateFormatter().string(from: holiday.start) == "2026-12-21T19:00:00Z"
-                     && ISO8601DateFormatter().string(from: holiday.end) == "2027-01-04T00:00:00Z", "11:00 and 16:00 Pacific")
+        precondition(abs(ahead.points.last!.median - 35) < 5, "half the points a day from here on: \(ahead.points.last!.median)")
+        precondition(ClaudeQuotaInsights.paceChange(weekly: halved[1], now: now)! < -0.35, "the comparison with last week is of the quota as read")
 
         // The size of the limits. A dollar of Opus takes half a 5-hour point, a
         // dollar of Fable one and a quarter. The ratio of the limits stays 7 throughout.
@@ -108,8 +101,8 @@ struct QuotaForecastRegression {
                 return DailyModelCost(day: day, costs: [name: (points[day] ?? 0) * perPoint * goesFurther(index) * local(index)])
             }
         }
-        func measure(_ costs: [DailyModelCost], _ lanes: [ClaudeQuotaSeries], meter: QuotaMeter = .plain) -> QuotaAllowance {
-            QuotaAllowance.make(costs: costs, fiveHour: lanes[0], weekly: lanes[1], meter: meter, now: now, calendar: utc)!
+        func measure(_ costs: [DailyModelCost], _ lanes: [ClaudeQuotaSeries]) -> QuotaAllowance {
+            QuotaAllowance.make(costs: costs, fiveHour: lanes[0], weekly: lanes[1], now: now, calendar: utc)!
         }
         let mixed: (Int) -> String = { $0 % 5 == 4 ? "claude-fable-5-2" : "claude-opus-5-5" }
         // Every sixth day two thirds of the use is on another device.
@@ -121,19 +114,33 @@ struct QuotaForecastRegression {
         // The sixth, twelfth and eighteenth; the last has too little use by noon to count.
         precondition(usual.days.filter { !$0.isLocal }.count == 3 && usual.days.count == 23, "days with use elsewhere stand out")
 
-        let doubled = measure(costs(halved, days: 24, model: { $0 < 21 ? mixed($0) : "claude-opus-5-6" }, goesFurther: { $0 >= 21 ? 2 : 1 }),
-                              halved, meter: meter)
-        precondition(abs(doubled.reach - 2) < 0.05 && doubled.change?.day == begins && doubled.promotion == offer, "the offer shows: \(doubled.reach)")
+        let doubled = measure(costs(halved, days: 24, model: { $0 < 21 ? mixed($0) : "claude-opus-5-6" }, goesFurther: { $0 >= 21 ? 2 : 1 }), halved)
+        precondition(abs(doubled.reach - 2) < 0.05 && doubled.change?.day == began && doubled.levels.last?.interval.end == .distantFuture,
+                     "two days are enough to see it: \(doubled.reach)")
         precondition(abs(doubled.windowValue! - 400) < 8 && doubled.change?.newModel == "claude-opus-5-6")
         precondition(abs(doubled.windowsPerWeek! - usual.windowsPerWeek!) < 0.5, "while the ratio of the two limits says nothing")
-        // Without knowing of the offer, two days are enough to see it.
-        let unknown = measure(costs(halved, days: 24, model: { _ in "claude-opus-5-5" }, goesFurther: { $0 >= 21 ? 2 : 1 }), halved)
-        precondition(abs(unknown.reach - 2) < 0.05 && unknown.change?.day == begins, "found from the readings alone")
-        // Two days of use elsewhere are not a smaller limit; five at one level are.
-        precondition(QuotaAllowance.turn([1, 1, 1, 0.5, 0.5]) == nil && QuotaAllowance.turn([1, 1, 0.5, 0.52, 0.5, 0.49, 0.5]) == 2)
-        precondition(QuotaAllowance.turn([1, 1, 0.1, 0.6, 0.3, 0.5, 0.2]) == nil, "scattered days are use elsewhere")
+        precondition(doubled.meter.multiplier(at: now) == doubled.reach && doubled.meter.multiplier(at: day0) == 1)
+
+        // Back to the usual: once two days show it, the level is over but still known for its days.
+        let raised = 15..<20, rose = day0.addingTimeInterval(15 * 86_400), fell = day0.addingTimeInterval(20 * 86_400)
+        let bygone = history(days: 23.5, perDay: { _ in 10 }) { $0 > rose && $0 <= fell ? 0.5 : 1 }
+        let after = measure(costs(bygone, days: 24, model: { _ in "claude-opus-5-5" }, goesFurther: { raised.contains($0) ? 2 : 1 }), bygone)
+        precondition(after.reach == 1 && after.change == nil && abs(after.windowValue! - 200) < 3, "the usual again: \(after.reach)")
+        precondition(after.levels.count == 1 && after.levels[0].interval == DateInterval(start: rose, end: fell) && abs(after.levels[0].reach - 2) < 0.05,
+                     "its days keep their level: \(after.levels)")
+
+        func runs(_ reach: [Double], points: Double = 50, local: Bool = false) -> [Range<Int>] {
+            QuotaAllowance.runs(reach.map { ($0, points) }, lastIsLocal: local)
+        }
+        precondition(runs([1, 1, 1.8], points: 80) == [2..<3] && runs([1, 1, 1.8]).isEmpty && runs([1, 1, 1.4], points: 80).isEmpty,
+                     "one day counts only when busy and clear")
+        precondition(runs([1, 1.8, 1.9, 1.0, 1.8]) == [1..<5], "one day with use elsewhere does not end it")
+        precondition(runs([1, 1.8, 1.9, 1.0]) == [1..<4] && runs([1, 1.8, 1.9, 1.0], local: true) == [1..<3]
+                     && runs([1, 1.8, 1.9, 1.0, 1.0]) == [1..<3], "it ends with two usual days, or one known to be local")
+        precondition(runs([1, 1, 1, 0.5, 0.5]).isEmpty && runs([1, 1, 0.5, 0.52, 0.5, 0.49, 0.5]) == [2..<7]
+                     && runs([1, 1, 0.1, 0.6, 0.3, 0.5, 0.2]).isEmpty, "shorter: five days at one level, not scattered use elsewhere")
         precondition(QuotaAllowance.make(costs: [], fiveHour: steady[0], weekly: steady[1]) == nil)
         precondition(QuotaAllowance.title(ofModel: "claude-opus-5-6") == "Opus 5.6" && QuotaAllowance.title(ofModel: "claude-haiku-4-5-20251001") == "Haiku 4.5")
-        print("PASS | Quota size: offers, usual level by model, use elsewhere and unannounced changes")
+        print("PASS | Quota size: usual level by model, use elsewhere, changes and their end, from readings alone")
     }
 }

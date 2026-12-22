@@ -246,8 +246,8 @@ struct ProviderDashboard: Identifiable, Hashable {
         return []
     }
 
-    /// How usage counts toward this account's limits over time.
-    var quotaMeter: QuotaMeter { id == "claude" ? .claude(history: claudeQuotaHistory) : .plain }
+    /// How far this account's quota was measured to go over time.
+    var quotaMeter: QuotaMeter { quotaAllowance?.meter ?? .plain }
 
     var quotaSectionTitle: String { hasClaudeSharedQuota ? L("Subscription quota · all devices") : L("Quotas") }
     var summarySectionTitle: String { (id == "claude" || id == "antigravity") ? L("Local usage") : L("Summary") }

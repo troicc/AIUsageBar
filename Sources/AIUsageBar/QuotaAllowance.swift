@@ -48,8 +48,10 @@ struct QuotaAllowance: Hashable {
     let change: Change?
     /// Full 5-hour windows a week holds.
     let windowsPerWeek: Double?
-    /// The offer running now, if any.
-    let promotion: QuotaPromotion?
+    /// Every stretch measured at another level, the present one last and open-ended.
+    let levels: [QuotaLevel]
+
+    var meter: QuotaMeter { QuotaMeter(levels: levels) }
 
     /// API-equivalent cost of a full 5-hour window now, in the family used most.
     var windowValue: Double? { families.first.map { $0.windowValue * reach } }
@@ -60,6 +62,8 @@ struct QuotaAllowance: Hashable {
 
     /// Days with less 5-hour use than this are too coarse: readings are whole percentages.
     static let minimumPoints: Double = 20
+    /// Days that must agree on the usual before anything is measured against it.
+    static let settledDays = 6
 
     static func family(of model: String) -> String {
         let name = model.lowercased()
@@ -75,7 +79,7 @@ struct QuotaAllowance: Hashable {
     }
 
     static func make(costs: [DailyModelCost], fiveHour: ClaudeQuotaSeries, weekly: ClaudeQuotaSeries?,
-                     meter: QuotaMeter = .plain, now: Date = Date(), calendar: Calendar = .current) -> QuotaAllowance?
+                     now: Date = Date(), calendar: Calendar = .current) -> QuotaAllowance?
     {
         func daily(_ series: ClaudeQuotaSeries?) -> [Date: Double] {
             var result: [Date: Double] = [:]
@@ -95,26 +99,20 @@ struct QuotaAllowance: Hashable {
         }.sorted { $0.day < $1.day }
         guard entries.count >= 4 else { return nil }
 
-        // The usual rates come from the days before the offer that runs now, and
-        // from outside any other. With too few of those, from all days, as work.
-        let running = meter.promotion(at: now)
-        let plain = entries.filter { meter.promotion(at: $0.day.addingTimeInterval(43_200)) == nil && !overlapsStart($0.day, meter, calendar) }
-        let basis = plain.count >= 4 ? plain : entries
-
         // Quota points one dollar of each family takes. Other devices only add
         // points, so what a family itself takes is where its days crowd
         // together, not their average.
         var use: [String: Double] = [:]
-        for entry in basis { for (family, cost) in entry.families { use[family, default: 0] += cost } }
+        for entry in entries { for (family, cost) in entry.families { use[family, default: 0] += cost } }
         let order = use.keys.sorted { use[$0]! == use[$1]! ? $0 < $1 : use[$0]! > use[$1]! }
         guard let main = order.first else { return nil }
         var rates: [String: (rate: Double, days: Int)] = [:]
-        let pure = { (family: String) in basis.filter { ($0.families[family] ?? 0) >= $0.total * 0.9 } }
+        let pure = { (family: String) in entries.filter { ($0.families[family] ?? 0) >= $0.total * 0.9 } }
         guard let first = crowded(pure(main).map { ($0.total / $0.points, $0.points) }), first.value > 0 else { return nil }
         rates[main] = (1 / first.value, first.count)
         for family in order.dropFirst() {
             // What is left of a mixed day's points once the families known so far are taken off.
-            let values = basis.compactMap { entry -> (Double, Double)? in
+            let values = entries.compactMap { entry -> (Double, Double)? in
                 let own = entry.families[family] ?? 0
                 guard own >= entry.total * 0.25 else { return nil }
                 let others = entry.families.reduce(0.0) { $1.key == family ? $0 : $0 + $1.value * (rates[$1.key]?.rate ?? 1 / first.value) }
@@ -130,25 +128,22 @@ struct QuotaAllowance: Hashable {
             return (entry, usual / entry.points)
         }
 
-        // Where the present level began: with the offer that runs now, or else
-        // where the latest days all stand clear of the usual on one side.
-        let start: Int?
-        if let running = running {
-            let first = calendar.startOfDay(for: running.interval.start)
-            start = days.firstIndex { $0.entry.day >= first }
-        } else {
-            start = turn(days.map { $0.reach })
+        // Where days in a row went further than usual, or lately fell short of it.
+        // Against a usual that only a few days agree on, a change means nothing yet.
+        let runs = first.count < settledDays ? [] : Self.runs(days.map { ($0.reach, $0.entry.points) }, lastIsLocal: isLocal(fiveHour))
+        let levels: [(first: Int, end: Int, reach: Double)] = runs.compactMap { run in
+            guard let level = crowded(days[run].filter { ($0.reach >= 1) == (days[run.lowerBound].reach >= 1) }
+                                        .map { ($0.reach, $0.entry.points) })?.value, abs(level - 1) >= 0.2 else { return nil }
+            return (run.lowerBound, run.upperBound, level)
         }
-        let recent = start.map { Array(days[$0...]) } ?? []
-        let level = recent.isEmpty ? nil : crowded(recent.map { ($0.reach, $0.entry.points) })?.value
-        var change: Change?
-        if let index = start, let level = level, abs(level - 1) >= 0.2 {
-            let before = days[..<index].suffix(7).max { $0.entry.points < $1.entry.points }?.entry.model
-            let after = recent.max { $0.entry.points < $1.entry.points }?.entry.model
-            change = Change(day: days[index].entry.day, before: 1, after: level, newModel: before == after ? nil : after)
+        let current = levels.last.flatMap { $0.end == days.count ? $0 : nil }
+        let change = current.map { level -> Change in
+            let before = days[..<level.first].suffix(7).max { $0.entry.points < $1.entry.points }?.entry.model
+            let after = days[level.first...].max { $0.entry.points < $1.entry.points }?.entry.model
+            return Change(day: days[level.first].entry.day, before: 1, after: level.reach, newModel: before == after ? nil : after)
         }
         let list = days.enumerated().map { index, day -> Day in
-            let expected = start.map { index >= $0 } == true ? level ?? 1 : 1
+            let expected = levels.first { $0.first <= index && index < $0.end }?.reach ?? 1
             return Day(day: day.entry.day, cost: day.entry.total, fiveHourPoints: day.entry.points,
                        weeklyPoints: weeklyPoints[day.entry.day] ?? 0, reach: day.reach, isLocal: day.reach >= expected * 0.8)
         }
@@ -156,13 +151,17 @@ struct QuotaAllowance: Hashable {
         return QuotaAllowance(
             days: list, families: families, reach: change?.after ?? 1, change: change,
             windowsPerWeek: weekly.flatMap { ClaudeQuotaInsights.scaleTrend(fiveHour: fiveHour, weekly: $0, calendar: calendar).current },
-            promotion: running)
+            levels: levels.map { level in
+                QuotaLevel(interval: DateInterval(start: days[level.first].entry.day,
+                                                  end: level.end < days.count ? days[level.end].entry.day : .distantFuture),
+                           reach: level.reach)
+            })
     }
 
-    /// Whether an offer began or ended during `day`, which then counts at two rates.
-    private static func overlapsStart(_ day: Date, _ meter: QuotaMeter, _ calendar: Calendar) -> Bool {
-        guard let whole = calendar.dateInterval(of: .day, for: day) else { return false }
-        return meter.changes(in: whole)
+    /// Whether nearly all the quota taken in the last day was taken while
+    /// Claude Code ran here, so that the last day speaks for itself.
+    private static func isLocal(_ series: ClaudeQuotaSeries) -> Bool {
+        series.attributedPoints >= minimumPoints && series.claudeCodePoints >= series.attributedPoints * 0.9
     }
 
     /// The value most of the weight lies close to (within an eighth), and how
@@ -179,26 +178,38 @@ struct QuotaAllowance: Hashable {
         return best.map { (ClaudeQuotaInsights.median($0.members), $0.members.count) }
     }
 
-    /// The first of the latest days that all went at least 30% further than
-    /// usual (two will do, as nothing else can cause that), or all fell 30%
-    /// short of it at one steady level (five days, as use elsewhere does too).
-    static func turn(_ reach: [Double]) -> Int? {
-        func run(_ matches: (Double) -> Bool) -> Int {
-            var count = 0
-            for value in reach.reversed() {
-                guard matches(value) else { break }
-                count += 1
+    /// Runs of days off the usual level, from the measured days alone.
+    ///
+    /// Further: at least 30%, on two days, or on one busy day at 50%, since
+    /// nothing else can cause that. One lower day does not end such a run, as
+    /// use elsewhere lowers a day too; two do, or a last day known to be local.
+    ///
+    /// Shorter: the latest five days or more, all 30% short at one steady level.
+    static func runs(_ days: [(reach: Double, points: Double)], lastIsLocal: Bool = false) -> [Range<Int>] {
+        var result: [Range<Int>] = []
+        var index = 0
+        while index < days.count {
+            guard days[index].reach >= 1.3 else { index += 1; continue }
+            var last = index
+            while true {
+                if last + 1 < days.count, days[last + 1].reach >= 1.3 { last += 1; continue }
+                if last + 2 < days.count, days[last + 2].reach >= 1.3 { last += 2; continue }
+                break
             }
-            return count
+            let high = days[index...last].filter { $0.reach >= 1.3 }
+            if high.count >= 2 || high.contains(where: { $0.reach >= 1.5 && $0.points >= 60 }) {
+                // One lower day at the very end is not enough to call it over.
+                let isOpen = last + 2 == days.count && !lastIsLocal
+                result.append(index..<(isOpen ? days.count : last + 1))
+            }
+            index = last + 1
         }
-        let further = run { $0 >= 1.3 }
-        if further >= 2, further < reach.count { return reach.count - further }
-        let shorter = run { $0 <= 0.7 }
-        if shorter >= 5, shorter < reach.count,
-           let level = crowded(reach.suffix(shorter).map { ($0, 1) }), level.count * 5 >= shorter * 4
+        let shorter = days.reversed().prefix { $0.reach <= 0.7 }.count
+        if shorter >= 5, shorter < days.count,
+           let level = crowded(days.suffix(shorter).map { ($0.reach, 1) }), level.count * 5 >= shorter * 4
         {
-            return reach.count - shorter
+            result.append((days.count - shorter)..<days.count)
         }
-        return nil
+        return result
     }
 }

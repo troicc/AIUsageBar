@@ -74,7 +74,7 @@ enum UIGallery {
                 if let fiveHour = dashboard.claudeQuotaHistory.first(where: { $0.id == "five-hour" }) {
                     dashboard.quotaAllowance = QuotaAllowance.make(
                         costs: tokenHistory.dailyModelCosts(for: original), fiveHour: fiveHour,
-                        weekly: dashboard.claudeQuotaHistory.first { $0.id == "weekly" }, meter: dashboard.quotaMeter)
+                        weekly: dashboard.claudeQuotaHistory.first { $0.id == "weekly" })
                 }
                 for series in dashboard.claudeQuotaHistory {
                     print(String(format: "%@: %d samples, Claude Code %.1f pts, other %.1f pts",

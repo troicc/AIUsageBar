@@ -261,7 +261,7 @@ struct ProviderDetailPopoverView: View {
                     : dashboard.id == "antigravity"
                     ? L("Subscription quota shared across Antigravity on all devices. Token and cost figures below read local conversation databases on this Mac only.")
                     : nil) {
-                if let promotion = dashboard.quotaMeter.promotion(at: Date()) { QuotaPromotionChip(promotion: promotion) }
+                if let promotion = QuotaPromotion.announced(for: dashboard.id) { QuotaPromotionChip(promotion: promotion) }
             }
             VStack(spacing: 16) {
                 ForEach(dashboard.quotas) { lane in

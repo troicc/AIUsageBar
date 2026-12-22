@@ -1,6 +1,25 @@
 import SwiftUI
 
-/// "2× until Jan 4, 08:00": an offer that makes use count less, linked to its terms.
+/// An offer the provider announced. It is shown as a notice beside the quota
+/// and nothing more: it lives with the views, out of reach of the statistics,
+/// whose sources and tests are built without this file.
+struct QuotaPromotion: Hashable {
+    let interval: DateInterval
+    let multiplier: Double
+    let source: URL
+
+    /// 21 December 2026, 11:00 PT to 3 January 2027, 16:00 PT.
+    static let claudeHoliday2026 = QuotaPromotion(
+        interval: DateInterval(start: Date(timeIntervalSince1970: 1_797_879_600), end: Date(timeIntervalSince1970: 1_799_020_800)),
+        multiplier: 2,
+        source: URL(string: "https://support.claude.com/en/articles/19096155-holiday-2026-usage-promotion")!)
+
+    static func announced(for provider: String, at date: Date = Date()) -> QuotaPromotion? {
+        [claudeHoliday2026].first { provider == "claude" && $0.interval.start <= date && date < $0.interval.end }
+    }
+}
+
+/// "Announced: 2× until Jan 4, 08:00", linked to the provider's page.
 struct QuotaPromotionChip: View {
     let promotion: QuotaPromotion
     @Environment(\.openURL) private var openURL
@@ -10,7 +29,7 @@ struct QuotaPromotionChip: View {
         Button(action: { openURL(promotion.source) }) {
             HStack(spacing: 4) {
                 Image(systemName: "gift.fill").font(.system(size: 8.5, weight: .semibold))
-                Text(L("Official %@× until %@", InsightFormat.multiple(promotion.multiplier),
+                Text(L("Announced: %@× until %@", InsightFormat.multiple(promotion.multiplier),
                        DS.dateFormatter(template: "MdHHmm").string(from: promotion.interval.end)))
             }
             .font(.system(size: 10, weight: .semibold).monospacedDigit())
@@ -23,8 +42,7 @@ struct QuotaPromotionChip: View {
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
         .fixedSize()
-        .help(L("Use counts 1/%@ toward the 5-hour and weekly limits during this offer, so the bars fill more slowly while the limits read the same. The provider may end it early. Click for the terms.",
-                InsightFormat.multiple(promotion.multiplier)))
+        .help(L("A notice from the provider, for information only. It does not enter any figure, chart or forecast here; those come from your own readings. Click for the announcement."))
     }
 }
 
@@ -41,10 +59,7 @@ struct QuotaAllowanceSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center) {
-                DSSectionLabel(title: L("Quota size"))
-                if let promotion = allowance.promotion { QuotaPromotionChip(promotion: promotion) }
-            }
+            DSSectionLabel(title: L("Quota size"), trailing: L("Measured on this Mac"))
             HStack(alignment: .center, spacing: 14) {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(alignment: .firstTextBaseline, spacing: 1) {
@@ -90,10 +105,7 @@ struct QuotaAllowanceSection: View {
         if let change = allowance.change {
             parts.append(L("Since %@ the same quota has covered %@× the use it usually does, by the cost of Claude Code on this Mac.",
                            InsightFormat.day(change.day), String(format: "%.1f", change.after)))
-            if let promotion = allowance.promotion {
-                parts.append(L("Officially it is %@×; use on the web or other devices makes it measure lower.",
-                               InsightFormat.multiple(promotion.multiplier)))
-            }
+            parts.append(L("Use on the web or other devices makes it measure lower."))
             if let model = change.newModel {
                 parts.append(L("The main model changed to %@ as well, which can account for part of it.", QuotaAllowance.title(ofModel: model)))
             }
@@ -150,7 +162,7 @@ struct QuotaAllowanceSection: View {
 
 /// How far the quota went each day against the usual (1×): solid dots where
 /// local use explains it, hollow ones where much came from elsewhere, the
-/// level since the last change, and a shaded stretch while an offer runs.
+/// level since the last change on a shaded ground.
 struct QuotaReachChart: View {
     let allowance: QuotaAllowance
     var brand: Color = QuotaInsightStyle.brand

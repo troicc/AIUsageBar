@@ -50,7 +50,7 @@ struct QuotaForecastBacktest {
         let history = ["five-hour", "weekly"].compactMap { id in
             lanes[id].map { ClaudeQuotaSeries(id: id, title: id, samples: $0.sorted { $0.timestamp < $1.timestamp }) }
         }
-        let meter = QuotaMeter.claude(history: history)
+        let meter = QuotaMeter.plain
         if which != "five-hour" { weekly(history, meter) }
         if which != "weekly" { fiveHour(history, meter) }
     }

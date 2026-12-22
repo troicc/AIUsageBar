@@ -210,7 +210,7 @@ struct ClaudeQuotaHistoryView: View {
             header(facts)
             if let lane = facts.lane, let series = series, let last = lane.samples.last {
                 QuotaTrendHero(title: lane.title, last: last, pace: facts.pace, isWeekly: facts.isWeekly, now: facts.now,
-                               showsRemaining: showsHeadline, ending: endingOffer(facts), brand: brand)
+                               showsRemaining: showsHeadline, brand: brand)
                 insightChart(series, facts: facts)
                 footer(lane, facts: facts)
             } else {
@@ -218,13 +218,6 @@ struct ClaudeQuotaHistoryView: View {
                     .font(.system(size: 11)).foregroundColor(.secondary)
             }
         }
-    }
-
-    /// The running offer, when it ends before the shown window resets.
-    private func endingOffer(_ facts: QuotaTrendFacts) -> QuotaPromotion? {
-        guard let offer = dashboard.quotaMeter.promotion(at: facts.now), let cycle = facts.pace?.cycle,
-              offer.interval.end < cycle.end else { return nil }
-        return offer
     }
 
     /// The 5-hour allowance, where the quota went, and any notice.

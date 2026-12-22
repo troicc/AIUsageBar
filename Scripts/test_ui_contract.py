@@ -282,4 +282,14 @@ for _source in SOURCES.glob("*.swift"):
     for _key in _re.findall(r'\bL\(\s*"((?:[^"\\]|\\.)*)"', _source.read_text()):
         assert _key in _merged, f"missing translation in {_source.name}: {_key}"
 
+# What a provider announces is a notice beside the quota. Measurements,
+# forecasts and stored history must come from readings alone.
+for _source in SOURCES.glob("*.swift"):
+    if _source.name in {"ClaudeQuotaAllowanceView.swift", "DashboardViews.swift"}:
+        continue
+    assert "QuotaPromotion" not in _source.read_text(), f"an announcement reaches {_source.name}"
+_views = (SOURCES / "ClaudeQuotaAllowanceView.swift").read_text()
+assert "QuotaPromotion" not in _views[_views.index("struct QuotaAllowanceSection"):], "an announcement reaches the measured figures"
+assert (SOURCES / "DashboardViews.swift").read_text().count("QuotaPromotion.announced") == 1
+
 print("All-provider authentication UI contract tests passed.")

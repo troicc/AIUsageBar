@@ -2,7 +2,7 @@
 
 > ⚠️ **记忆漂移提醒：本文件只是 2026-08-01 的人工快照，不是事实源。** 分支、HEAD、工作树、上游能力、依赖版本、CI 和发布状态都可能在下一次对话前改变。每次开始分析、修改、发布或接手任务时，必须先读取本文件，再用 `git status --short --branch`、`git log -5 --oneline --decorate`、`git branch -vv` 和当前代码/测试重新验证。发生冲突时，以工作树、代码、测试、CI 和 Git 历史为准，并在同一轮改动中同步修正本文件；不得仅凭模型记忆或本文件里的旧结论继续操作。
 
-## 2026-12-22 额度规模改为实测绝对量、预测改为概率区间、全项目审查（已提交到 main 并推送）
+## 2026-12-22 额度规模改为实测绝对量、预测改为概率区间、全项目审查（已安装 build 202612221421，已提交到 main 并推送）
 
 - 现象（用户反馈）：Claude 官方说额度翻倍，自己也觉得更耐用，但“一周约等于几个满 5 小时额度”一直不变；预测曲线太随便；要求全面审查。
 - **根因**：那个数是“5 小时点数 ÷ 周点数”，只反映两个上限之比。官方假日活动（[说明](https://support.claude.com/en/articles/19096155-holiday-2026-usage-promotion)）是 2026-12-21 11:00 PT 到 2027-01-03 16:00 PT（北京 12/22 03:00 到 1/4 08:00）用量按一半同时计入两个上限，比值当然不变（本机活动前后都约 7.4）。比值没算错，是选错了指标。
@@ -25,7 +25,10 @@
   - Token 历史“全部账号”重复计算同一份本机日志（本机 Codex 13.03B → 5.03B，只在读取时去重，账本不删）；换时区后近 30 天翻倍；不完整扫描覆盖完整的一天；订阅日为 29–31 号时周期起点错误；余额历史平稳段只留首尾读数。
   - Antigravity 价格表补上 Gemini 4 Carbon/Neon/Hydrogen 与 Claude 5.x（均核对过官方价格页；Gemini 4 Argon 官方页没有价格，仍不计价），并支持 `-medium`/`-high`。
   - 中文界面里的英文日期、时长和汇率错误；合并图标模式下无效的开关；菜单栏预览与真实图标不是同一个账号。
-- 验证：`test_cost_history_parser.sh` 全部 16 块（新增 `quota_forecast_regression.swift`，并给额度历史、趋势、Token 账本、余额历史、Antigravity 回归补了用例）、UI/发布/冒烟契约、provider auth、patcher、视觉检查通过；`quota_trend_bench` 滑动平均约 7 ms、悬停约 2 ms；画廊中英文、浅深色人工检查。安装后首次刷新：两份额度历史的旧读数全部保留，Token 账本 1828 行无丢失，余额历史 8472 → 2 条且余额不变。旧版备份 `/private/tmp/aiusagebar-install-backup.CbvFGA/AIUsageBar.app`。菜单按住滑开、设置里的 ⌘V 和 SwiftPM 测试（需 CI 的 Swift 6.2）没有在本机实测。
+- 验证：`test_cost_history_parser.sh` 全部 16 块（新增 `quota_forecast_regression.swift`，并给额度历史、趋势、Token 账本、余额历史、Antigravity 回归补了用例）、UI/发布/冒烟契约、provider auth、patcher、视觉检查通过；`quota_trend_bench` 滑动平均约 7 ms、悬停约 2 ms；画廊中英文、浅深色人工检查。安装后首次刷新：两份额度历史的旧读数全部保留，Token 账本 1828 行无丢失，余额历史 8472 → 2 条且余额不变。旧版备份 `/private/tmp/aiusagebar-install-backup.CbvFGA/AIUsageBar.app`。菜单按住滑开、设置里的 ⌘V 没有在本机实测。
+  - 之后去掉公告影响的版本是 build 202612221421，上一版备份 `/private/tmp/aiusagebar-install-backup.JanVjn/AIUsageBar.app`。CI run 50990220321（提交 75086ab）全部通过，含 SwiftPM 测试和双架构打包；第一次（48b7e7e）失败是 `CoreBehaviorTests` 还认定 Gemini 4 Carbon 无价格，改价格表时要同时查 `Tests/`。
+  - 安装后 21 分钟用了 19 s CPU，`sample` 确认是用户在弹窗里滚动，空闲时约 0；不是后台空转。
+  - 装好之后又把按天汇总改为每天只查一次日历（`ClaudeQuotaSeries.dailyPoints`）：`QuotaAllowance.make` 从约 200 ms 降到约 10 ms。**这一项还没装进 /Applications**，随下次构建生效。
 - **没有采纳**：给 `cost` 加 `--days 32`（修 31 天周期最后一天少算第一天）。本机首次扫描 32 天约 8 分钟，超过 App 的 180 秒超时，会导致费用取不到。Antigravity 扫描上限（按目前增速约 2027-07 触到）也还没处理。
 
 ## 2026-12-19 Antigravity 显示账号、订阅档次与修复闲置窗口重复行（已安装 build 202612192041，已提交到 main 并推送）

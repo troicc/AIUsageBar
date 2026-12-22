@@ -81,12 +81,7 @@ struct QuotaAllowance: Hashable {
     static func make(costs: [DailyModelCost], fiveHour: ClaudeQuotaSeries, weekly: ClaudeQuotaSeries?,
                      now: Date = Date(), calendar: Calendar = .current) -> QuotaAllowance?
     {
-        func daily(_ series: ClaudeQuotaSeries?) -> [Date: Double] {
-            var result: [Date: Double] = [:]
-            for step in series?.consumptionSteps() ?? [] { result[calendar.startOfDay(for: step.timestamp), default: 0] += step.points }
-            return result
-        }
-        let points = daily(fiveHour), weeklyPoints = daily(weekly)
+        let points = fiveHour.dailyPoints(calendar: calendar), weeklyPoints = weekly?.dailyPoints(calendar: calendar) ?? [:]
         struct Entry { let day: Date; let points: Double; let total: Double; let families: [String: Double]; let model: String }
         let entries: [Entry] = costs.compactMap { cost in
             let day = calendar.startOfDay(for: cost.day)
@@ -150,7 +145,7 @@ struct QuotaAllowance: Hashable {
         let families = order.compactMap { family in rates[family].map { Family(id: family, windowValue: 100 / $0.rate, days: $0.days) } }
         return QuotaAllowance(
             days: list, families: families, reach: change?.after ?? 1, change: change,
-            windowsPerWeek: weekly.flatMap { ClaudeQuotaInsights.scaleTrend(fiveHour: fiveHour, weekly: $0, calendar: calendar).current },
+            windowsPerWeek: weekly == nil ? nil : ClaudeQuotaInsights.scaleTrend(fiveHourDays: points, weeklyDays: weeklyPoints).current,
             levels: levels.map { level in
                 QuotaLevel(interval: DateInterval(start: days[level.first].entry.day,
                                                   end: level.end < days.count ? days[level.end].entry.day : .distantFuture),

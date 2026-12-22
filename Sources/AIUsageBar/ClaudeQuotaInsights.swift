@@ -299,14 +299,10 @@ struct ClaudeQuotaInsights: Hashable {
     static func scaleTrend(fiveHour: ClaudeQuotaSeries, weekly: ClaudeQuotaSeries,
                            calendar: Calendar = .current) -> QuotaScaleTrend
     {
-        func daily(_ series: ClaudeQuotaSeries) -> [Date: Double] {
-            var result: [Date: Double] = [:]
-            for step in series.consumptionSteps() {
-                result[calendar.startOfDay(for: step.timestamp), default: 0] += step.points
-            }
-            return result
-        }
-        let fiveHourDays = daily(fiveHour), weeklyDays = daily(weekly)
+        scaleTrend(fiveHourDays: fiveHour.dailyPoints(calendar: calendar), weeklyDays: weekly.dailyPoints(calendar: calendar))
+    }
+
+    static func scaleTrend(fiveHourDays: [Date: Double], weeklyDays: [Date: Double]) -> QuotaScaleTrend {
         let points = weeklyDays.keys.sorted().compactMap { day -> QuotaScaleTrend.Point? in
             guard let weeklyPoints = weeklyDays[day], weeklyPoints >= minimumDailyWeeklyPoints,
                   let fiveHourPoints = fiveHourDays[day], fiveHourPoints > 0 else { return nil }
@@ -414,6 +410,20 @@ struct ClaudeQuotaInsights: Hashable {
 }
 
 extension ClaudeQuotaSeries {
+    /// Points used on each calendar day. Readings come in order, so a day is
+    /// looked up once rather than for every rise: that is most of the cost.
+    func dailyPoints(calendar: Calendar = .current) -> [Date: Double] {
+        var result: [Date: Double] = [:]
+        var day: DateInterval?
+        for step in consumptionSteps() {
+            if day.map({ $0.start <= step.timestamp && step.timestamp < $0.end }) != true {
+                day = calendar.dateInterval(of: .day, for: step.timestamp)
+            }
+            result[day?.start ?? step.timestamp, default: 0] += step.points
+        }
+        return result
+    }
+
     /// Pace of the window that contains `now`, from its readings over the last
     /// `lookback`; the rate needs at least a quarter of that to project from.
     /// With a `rhythm`, the forecast spreads that rate over the coming hours

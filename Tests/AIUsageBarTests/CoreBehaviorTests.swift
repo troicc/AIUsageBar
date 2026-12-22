@@ -482,12 +482,20 @@ final class CoreBehaviorTests: XCTestCase {
 
     func testAntigravityPricingAndTokenOnlyDashboardBehavior() throws {
         XCTAssertNil(AntigravityBuiltInPricing.costUSD(
+            model: "gemini-4-argon",
+            date: Date(),
+            inputTokens: 1000,
+            cacheReadTokens: 500,
+            cacheWriteTokens: 0,
+            outputTokens: 200))
+        let carbon = try XCTUnwrap(AntigravityBuiltInPricing.costUSD(
             model: "gemini-4-carbon",
             date: Date(),
             inputTokens: 1000,
             cacheReadTokens: 500,
             cacheWriteTokens: 0,
             outputTokens: 200))
+        XCTAssertEqual(carbon, 1000 * 4e-6 + 500 * 0.2e-6 + 200 * 20e-6, accuracy: 1e-12)
         let gptOss = try XCTUnwrap(AntigravityBuiltInPricing.costUSD(
             model: "gpt-oss-120b-medium",
             date: Date(),
@@ -507,8 +515,8 @@ final class CoreBehaviorTests: XCTestCase {
 
         let json = """
         {"provider":"antigravity","source":"local","daily":[
-          {"date":"2026-11-16","totalTokens":4000,"modelBreakdowns":[{"modelName":"gemini-4-carbon","totalTokens":4000}]},
-          {"date":"2026-11-18","totalTokens":1000,"modelBreakdowns":[{"modelName":"gemini-4-carbon","totalTokens":1000}]}
+          {"date":"2026-11-16","totalTokens":4000,"modelBreakdowns":[{"modelName":"gemini-4-argon","totalTokens":4000}]},
+          {"date":"2026-11-18","totalTokens":1000,"modelBreakdowns":[{"modelName":"gemini-4-argon","totalTokens":1000}]}
         ]}
         """
         let snapshot = try XCTUnwrap(CLIClient.decodeSnapshots("{\"provider\":\"antigravity\"}").first)
